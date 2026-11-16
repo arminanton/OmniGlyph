@@ -2500,19 +2500,43 @@ describe('render style knobs: inkDilate / invert / paperGray / colorByClass / cl
     const zlib = await import('node:zlib');
     const w = (png[16]! << 24) | (png[17]! << 16) | (png[18]! << 8) | png[19]!;
     const h = (png[20]! << 24) | (png[21]! << 16) | (png[22]! << 8) | png[23]!;
+    const bitDepth = png[24]!;
     const colorType = png[25]!;
-    const ch = colorType === 2 ? 3 : 1;
     let pos = 8;
+    let plte: Buffer | null = null;
     const idats: Buffer[] = [];
     while (pos < png.length) {
       const len = (png[pos]! << 24) | (png[pos + 1]! << 16) | (png[pos + 2]! << 8) | png[pos + 3]!;
       const type = String.fromCharCode(png[pos + 4]!, png[pos + 5]!, png[pos + 6]!, png[pos + 7]!);
       const dataStart = pos + 8;
+      if (type === 'PLTE') plte = Buffer.from(png.subarray(dataStart, dataStart + len));
       if (type === 'IDAT') idats.push(Buffer.from(png.subarray(dataStart, dataStart + len)));
       if (type === 'IEND') break;
       pos = dataStart + len + 4;
     }
-    return { w, h, ch, data: zlib.inflateSync(Buffer.concat(idats)) };
+    const inflated = zlib.inflateSync(Buffer.concat(idats));
+    if (colorType === 3 && plte) {
+      const ch = 3;
+      const out = Buffer.alloc((w * ch + 1) * h);
+      const rowInStride = 1 + Math.ceil((w * bitDepth) / 8);
+      const mask = (1 << bitDepth) - 1;
+      const pxPerByte = 8 / bitDepth;
+      for (let y = 0; y < h; y++) {
+        const rowInOff = y * rowInStride + 1;
+        const rowOutOff = y * (w * ch + 1) + 1;
+        for (let x = 0; x < w; x++) {
+          const byteVal = inflated[rowInOff + Math.floor(x / pxPerByte)]!;
+          const shift = 8 - bitDepth * ((x % pxPerByte) + 1);
+          const idx = (byteVal >> shift) & mask;
+          out[rowOutOff + x * 3] = plte[idx * 3]!;
+          out[rowOutOff + x * 3 + 1] = plte[idx * 3 + 1]!;
+          out[rowOutOff + x * 3 + 2] = plte[idx * 3 + 2]!;
+        }
+      }
+      return { w, h, ch, data: out };
+    }
+    const ch = colorType === 2 ? 3 : 1;
+    return { w, h, ch, data: inflated };
   }
   const px = (d: { w: number; ch: number; data: Buffer }, x: number, y: number, c = 0): number =>
     d.data[y * (d.w * d.ch + 1) + 1 + x * d.ch + c]!;
