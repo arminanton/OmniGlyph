@@ -1205,3 +1205,45 @@ describe('IDS block rides inside the collapsed history image', () => {
     expect(withIds.info.collapsedImagePixels).toBeGreaterThan(without.info.collapsedImagePixels);
   });
 });
+
+describe('collapseHistory tail thinking blocks sanitization', () => {
+  it('strips thinking blocks from the uncollapsed tail to avoid prefix-check 400s', async () => {
+    const msgs: Message[] = [];
+    for (let i = 0; i < 10; i++) {
+      msgs.push(i % 2 === 0 ? usr(`q${i}: ` + 'x'.repeat(400)) : asst(`a${i}: ` + 'y'.repeat(400)));
+    }
+    // Tail assistant turn with thinking block + text + tool_use
+    msgs.push({
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'internal chain of thought', signature: 'sig_old' } as any,
+        { type: 'text', text: 'I will call a tool.' },
+        { type: 'tool_use', id: 'tool_1', name: 'bash', input: { cmd: 'ls' } },
+      ],
+    });
+    msgs.push({
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'tool_1', content: 'file.txt' },
+      ],
+    });
+
+    const { messages, info } = await collapseHistory(msgs, () => true, {
+      ...HISTORY_DEFAULTS,
+      collapseChunk: 0,
+      keepTail: 2,
+    });
+
+    expect(info.collapsedTurns).toBeGreaterThan(0);
+    const assts = messages.filter((m) => m.role === 'assistant');
+    expect(assts.length).toBeGreaterThan(0);
+    for (const a of assts) {
+      if (Array.isArray(a.content)) {
+        const types = a.content.map((b) => (b as any).type);
+        expect(types).not.toContain('thinking');
+        expect(types).not.toContain('redacted_thinking');
+      }
+    }
+  });
+});
+

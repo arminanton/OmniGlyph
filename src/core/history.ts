@@ -357,6 +357,37 @@ export function messageCacheControl(m: Message): CacheControl | undefined {
   return undefined;
 }
 
+/**
+ * Strip thinking and redacted_thinking blocks from assistant messages.
+ * When conversation history is altered (such as by history collapse prepending
+ * synthetic image messages or trimming turns), Anthropic's cryptographic signature
+ * prefix check fails on any subsequent thinking blocks. Stripping them allows
+ * the request to succeed without triggering a 400 prefix mismatch error.
+ */
+export function dropThinkingBlocks(messages: Message[]): Message[] {
+  let changed = false;
+  const result: Message[] = [];
+  for (const msg of messages) {
+    if (msg.role !== 'assistant' || !Array.isArray(msg.content)) {
+      result.push(msg);
+      continue;
+    }
+    const filtered = msg.content.filter(
+      (b) =>
+        b &&
+        (b as unknown as { type?: string }).type !== 'thinking' &&
+        (b as unknown as { type?: string }).type !== 'redacted_thinking',
+    );
+    if (filtered.length !== msg.content.length) {
+      changed = true;
+      result.push({ ...msg, content: filtered });
+    } else {
+      result.push(msg);
+    }
+  }
+  return changed ? result : messages;
+}
+
 /** Serialize messages [fromInclusive..upToExclusive) to a text blob with
  *  `<role>…</role>` XML wrappers. Open+close tags bracket each turn so a misread
  *  boundary self-corrects and the model attributes speakers reliably even off a
@@ -893,7 +924,13 @@ export async function collapseHistory(
     messages.slice(0, protectedPrefix),
     o.preserveReminderText,
   );
-  const tail = messages.slice(collapseLen);
+  // Strip thinking blocks from the uncollapsed tail. Anthropic cryptographically
+  // binds each thinking signature to the entire preceding conversation prefix.
+  // Because collapseHistory prepends the synthetic user image message in place of
+  // the collapsed turns, the prefix changed for every subsequent turn; any surviving
+  // thinking block in the tail will fail Anthropic's prefix check with a 400
+  // ("Invalid `signature` in `thinking` block. The block is bound to a different conversation").
+  const tail = dropThinkingBlocks(messages.slice(collapseLen));
   info.collapsedTurns = collapseLen - protectedPrefix;
   info.collapsedChars = text.length;
   info.collapsedImages = imageBlocks.length;

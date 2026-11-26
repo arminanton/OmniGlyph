@@ -17,7 +17,8 @@ import {
   buildBaselineCountTokensBody,
   buildCacheablePrefixCountTokensBody,
 } from './measurement.js';
-import type { Usage } from './types.js';
+import type { Message, Usage } from './types.js';
+import { dropThinkingBlocks } from './history.js';
 import {
   parseTrustAdjacentToolRounds,
   resolveTrustAdjacentToolRoundsEnv,
@@ -1067,6 +1068,42 @@ export function createProxy(config: ProxyConfig = {}) {
         status: 502,
         headers: { 'content-type': 'application/json' },
       });
+    }
+
+    if (
+      upstreamRes.status === 400 &&
+      isMessages &&
+      (bodyOut instanceof Uint8Array || typeof bodyOut === 'string')
+    ) {
+      try {
+        const errPeek = await upstreamRes.clone().text();
+        if (
+          errPeek.includes('Invalid `signature` in `thinking` block') ||
+          errPeek.includes('bound to a different conversation')
+        ) {
+          const bodyStr = typeof bodyOut === 'string' ? bodyOut : new TextDecoder().decode(bodyOut);
+          const parsed = JSON.parse(bodyStr) as { messages?: Message[] };
+          if (Array.isArray(parsed.messages)) {
+            const cleaned = dropThinkingBlocks(parsed.messages);
+            if (cleaned !== parsed.messages) {
+              parsed.messages = cleaned;
+              const healedBody = new TextEncoder().encode(JSON.stringify(parsed));
+              console.warn(
+                '[OmniGlyph heal] detected thinking signature mismatch 400; retrying upstream with stripped thinking blocks',
+              );
+              bodyOut = healedBody as unknown as BodyInit;
+              const retryRes = await fetch(upstreamUrl, {
+                method: req.method,
+                headers: outHeaders,
+                body: healedBody,
+              } as RequestInit);
+              upstreamRes = retryRes;
+            }
+          }
+        }
+      } catch {
+        // If peek or retry fails, continue with original response
+      }
     }
 
     // Retry-on-refusal (upstream #37): a classifier refusal on a TRANSFORMED
