@@ -324,6 +324,26 @@ describe('aggregateSessions', () => {
     // actual = 25100; saved = 9900. No wall-clock-only warmth is credited.
     expect(s.tokensSavedEst).toBe(19_800);
   });
+  it('counts Google/OpenAI cached_tokens in session cacheReadTokens', async () => {
+    writeEvents(tmp, [
+      ev({
+        first_user_sha8: 'gggggggg',
+        path: '/v1internal:streamGenerateContent',
+        input_tokens: 40_000,
+        cached_tokens: 36_000,
+        output_tokens: 500,
+      }),
+      ev({
+        first_user_sha8: 'gggggggg',
+        path: '/v1internal:streamGenerateContent',
+        input_tokens: 42_000,
+        cached_tokens: 38_000,
+        output_tokens: 400,
+      }),
+    ]);
+    const { sessions } = await aggregateSessions(tmp);
+    expect(sessions.get('gggggggg')!.cacheReadTokens).toBe(74_000);
+  });
 });
 
 // ---- filter + list ---------------------------------------------------------
