@@ -16,6 +16,7 @@ import {
 import {
   buildBaselineCountTokensBody,
   buildCacheablePrefixCountTokensBody,
+  isThreadContinuation,
 } from './measurement.js';
 import type { Message, Usage } from './types.js';
 import { dropThinkingBlocks } from './history.js';
@@ -978,9 +979,13 @@ export function createProxy(config: ProxyConfig = {}) {
             info.baselineProbeStatus = 'failed';
           } else if (cacheableExpected && cacheableResolved === null) {
             info.baselineProbeStatus = 'partial'; // dashboard excludes row; must not treat as cacheable=0
+          } else if (threadContinue) {
+            // Delta-only baseline vs full-thread usage: rollups must exclude the row.
+            info.baselineProbeStatus = 'partial';
           } else {
             info.baselineProbeStatus = 'ok';
           }
+          if (threadContinue) info.threadContinue = true;
         }
         await config.onRequest?.({
           method: req.method,
@@ -1046,6 +1051,10 @@ export function createProxy(config: ProxyConfig = {}) {
     let originalBody: Uint8Array | undefined;
     /** Untouched client body (failure capture only). */
     let rawClientBody: Uint8Array | undefined;
+    // Server-side thread continuation: the probe sees only the delta, while usage
+    // bills the server-held thread too, so the pair is not a counterfactual.
+    let threadContinue = false;
+    let responsesStreaming = false;
 
     if (isMessages || isOpenAIChat || isOpenAIResponses || isAntigravity || isGoogle) {
       const bodyIn = new Uint8Array(await req.arrayBuffer());
@@ -1123,6 +1132,7 @@ export function createProxy(config: ProxyConfig = {}) {
 
         if (isMessages && messagesAnthropic) {
           baselineStatusApplies = true;
+          threadContinue = isThreadContinuation(bodyIn);
           // Probes fire on the ORIGINAL body before the main forward so all three overlap.
           // count_tokens is not billed; ~30-80ms latency is hidden by the main forward.
           const ctBody = buildBaselineCountTokensBody(bodyIn);
