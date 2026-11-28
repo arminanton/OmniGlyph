@@ -775,21 +775,108 @@ async function sniffRefusal(res: Response): Promise<{ verdict: 'refusal' | 'ok';
   return { verdict: 'ok', replay: res };
 }
 
+/** anthropic-beta values count_tokens has rejected in this process. The client
+ *  (e.g. Claude Code) may send betas that /v1/messages accepts but
+ *  /v1/messages/count_tokens does not; we learn them from the 400 and drop them. */
+const MAX_COUNT_TOKENS_REJECTED_BETAS = 64;
+const countTokensRejectedBetas = new Set<string>();
+
+const REJECTED_BETA_RE = /Unexpected value\(s\) (.+?) for the `anthropic-beta` header/;
+const SAFE_ERROR_TOKEN_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/** Extract the beta names a count_tokens 400 complained about (backtick-quoted). */
+export function parseRejectedBetas(errorBody: string): string[] {
+  let msg = errorBody;
+  try {
+    const j = JSON.parse(errorBody) as { error?: { message?: unknown } };
+    if (typeof j?.error?.message === 'string') msg = j.error.message;
+  } catch { /* not JSON — scan raw text */ }
+  const m = REJECTED_BETA_RE.exec(msg);
+  if (!m) return [];
+  return [...(m[1] ?? '').matchAll(/`([^`]+)`/g)]
+    .map((x) => (x[1] ?? '').trim())
+    .filter((b) => b.length > 0 && b.length <= 128);
+}
+
+/** Remember a rejected beta with a hard cap so a long-running proxy cannot grow unboundedly. */
+export function rememberRejectedBeta(beta: string): boolean {
+  if (countTokensRejectedBetas.has(beta)) return false;
+  if (countTokensRejectedBetas.size >= MAX_COUNT_TOKENS_REJECTED_BETAS) {
+    const oldest = countTokensRejectedBetas.values().next().value;
+    if (oldest !== undefined) countTokensRejectedBetas.delete(oldest);
+  }
+  countTokensRejectedBetas.add(beta);
+  return true;
+}
+
+/** Format a count_tokens HTTP failure as status + safe error.type only (never raw upstream text). */
+export function formatCountTokensHttpError(status: number, errorBody: string): string {
+  try {
+    const j = JSON.parse(errorBody) as { error?: { type?: unknown } };
+    if (typeof j?.error?.type === 'string' && SAFE_ERROR_TOKEN_RE.test(j.error.type)) {
+      return `http_${status}:${j.error.type}`;
+    }
+  } catch { /* non-JSON body — keep status only */ }
+  return `http_${status}`;
+}
+
+function dropRejectedBetas(headers: Headers): void {
+  const raw = headers.get('anthropic-beta');
+  if (!raw || countTokensRejectedBetas.size === 0) return;
+  const kept = raw.split(',').map((b) => b.trim()).filter((b) => b && !countTokensRejectedBetas.has(b));
+  if (kept.length) headers.set('anthropic-beta', kept.join(','));
+  else headers.delete('anthropic-beta');
+}
+
+/** Test hook. */
+export function resetCountTokensRejectedBetasForTests(): void {
+  countTokensRejectedBetas.clear();
+}
+
 async function countTokensUpstream(
   countTokensUrl: string,
   body: Uint8Array,
   headers: Headers,
+  onError?: (reason: string) => void,
+  retried = false,
 ): Promise<number | null> {
   try {
+    headers = new Headers(headers);
+    dropRejectedBetas(headers);
     const res = await fetch(countTokensUrl, {
       method: 'POST',
       headers,
       body: body as unknown as BodyInit,
     });
-    if (!res.ok) return null;
+    if (res.status === 400 && !retried) {
+      const text = await res.text().catch(() => '');
+      const rejected = parseRejectedBetas(text);
+      let learned = false;
+      for (const b of rejected) {
+        if (rememberRejectedBeta(b)) learned = true;
+      }
+      if (learned) {
+        return countTokensUpstream(countTokensUrl, body, headers, onError, true);
+      }
+      onError?.(formatCountTokensHttpError(400, text));
+      return null;
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      onError?.(formatCountTokensHttpError(res.status, text));
+      return null;
+    }
     const json = (await res.json()) as { input_tokens?: unknown };
-    return typeof json.input_tokens === 'number' ? json.input_tokens : null;
-  } catch {
+    if (typeof json.input_tokens === 'number') return json.input_tokens;
+    onError?.('no_input_tokens_in_response');
+    return null;
+  } catch (e) {
+    const errName = (e as Error)?.name;
+    onError?.(
+      typeof errName === 'string' && SAFE_ERROR_TOKEN_RE.test(errName)
+        ? `fetch_error:${errName}`
+        : 'fetch_error',
+    );
     return null;
   }
 }
@@ -931,6 +1018,13 @@ export function createProxy(config: ProxyConfig = {}) {
     // reqBodyBytes: kept for lazy gzip on 4xx. reqBodySha8: computed eagerly for correlation.
     let reqBodyBytes: Uint8Array | undefined;
     let reqBodySha8: string | undefined;
+let responseContentType: string | undefined;
+    let responseContentEncoding: string | undefined;
+    let reqBodySha256: string | undefined;
+    // Set once the transform returns; read by fire() at event time.
+    let transformMs: number | undefined;
+    // Why the baseline count_tokens probe failed (status + upstream error), if it did.
+    let baselineProbeError: string | undefined;
 
     const fire = (
       status: number,
@@ -980,6 +1074,7 @@ export function createProxy(config: ProxyConfig = {}) {
           }
           if (baselineResolved === null) {
             info.baselineProbeStatus = 'failed';
+            if (baselineProbeError) info.baselineProbeError = baselineProbeError;
           } else if (cacheableExpected && cacheableResolved === null) {
             info.baselineProbeStatus = 'partial'; // dashboard excludes row; must not treat as cacheable=0
           } else if (threadContinue) {
@@ -1145,10 +1240,11 @@ export function createProxy(config: ProxyConfig = {}) {
             if (config.apiKey) ctHeaders.set('x-api-key', config.apiKey);
             // Mirror the actual outbound request base+path: count_tokens lives at
             // `<messages-path>/count_tokens`, so provider-prefixed routes like
-            // `/anthropic/messages` probe `/anthropic/messages/count_tokens`.
             const ctBase = providerPrefixed ? passthroughUpstream : upstream;
             const ctUrl = ctBase + url.pathname + '/count_tokens';
-            baselinePromise = countTokensUpstream(ctUrl, ctBody, ctHeaders);
+            baselinePromise = countTokensUpstream(ctUrl, ctBody, ctHeaders, (reason) => {
+              baselineProbeError = reason;
+            });
             // Null = no markers → cacheable=0 by definition, no probe needed.
             const ctCacheableBody = buildCacheablePrefixCountTokensBody(bodyIn);
             if (ctCacheableBody) {
