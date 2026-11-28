@@ -1200,6 +1200,21 @@ export async function renderTextToPngs(
 ): Promise<RenderedImage[]> {
   return renderTextToPngsWithCharLimit(text, cols, READABLE_CHARS_PER_IMAGE, style, maxHeightPx, slotText);
 }
+/** Exact page count that `renderTextToPngs` will emit, without allocating framebuffers. */
+export function countRenderedPages(
+  text: string,
+  cols: number = DEFAULT_COLS,
+  maxCharsPerImage: number = READABLE_CHARS_PER_IMAGE,
+  style: RenderStyle = {},
+  maxHeightPx: number = MAX_HEIGHT_PX,
+): number {
+  const markerScale = Math.max(1, Math.floor(style.markerScale ?? 1));
+  const cellH = renderCellHeight(style);
+  const lines = wrapLines(text, cols, markerScale, style.font);
+  const hardLinesPerImg = Math.max(1, Math.floor((maxHeightPx - 2 * PAD_Y) / cellH));
+  const linesPerImg = Math.min(hardLinesPerImg, Math.max(1, Math.floor(maxCharsPerImage / cols)));
+  return splitWrappedLinesIntoReadablePages(lines, linesPerImg, maxCharsPerImage).length;
+}
 
 // --- R2 multi-column rendering --------------------------------------------
 //

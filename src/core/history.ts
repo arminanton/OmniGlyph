@@ -13,7 +13,7 @@
 
 import type { CacheControl, ContentBlock, ImageBlock, Message, TextBlock, ToolUseBlock, ToolResultBlock } from './types.js';
 import { DENSE_CONTENT_CHARS_PER_IMAGE, DENSE_CONTENT_COLS, DENSE_RENDER_STYLE, neutralizeSentinel, reflow, roleSlotSegment, SLOT_MARK_ASSISTANT, SLOT_MARK_USER } from './render.js';
-import { appendIdsBlock, factSheetText } from './factsheet.js';
+import { appendIdsBlock, factSheetTextCached } from './factsheet.js';
 import { renderTextToPngsCached } from './render-cache.js';
 import { bytesToBase64 } from './png.js';
 import { guardImagedText } from './secret-guard.js';
@@ -906,7 +906,7 @@ export async function collapseHistory(
   // and reminder's factsheet sites in transform.ts. `text` is the whole-range
   // raw serialization (not the per-chunk reflowed chunkRender), so it needs
   // its own pass.
-  const historyFactSheet = factSheetText(guardImagedText(text).text);
+  const historyFactSheet = await factSheetTextCached(guardImagedText(text).text);
   const syntheticContent: ContentBlock[] = [
     { type: 'text', text: HISTORY_SYNTHETIC_INTRO },
     ...imageBlocks,
