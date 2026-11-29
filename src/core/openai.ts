@@ -6,6 +6,7 @@
  * is also rendered into images for token savings so calls do not depend only on OCR.
  */
 
+import { relocateOpenAIPins } from './pin.js';
 import {
   renderTextToPngs,
   reflow,
@@ -207,6 +208,7 @@ interface ResponsesInputItem {
 interface ResponsesRequest {
   model: string;
   instructions?: string;
+  previous_response_id?: string | null;
   input: string | Array<ResponsesInputItem | Record<string, unknown>>;
   tools?: unknown[];
   [k: string]: unknown;
@@ -1082,6 +1084,16 @@ export async function transformOpenAIResponses(
     info.reason = `parse_error: ${(e as Error).message}`;
     return { body, info };
   }
+  if (typeof req.previous_response_id === 'string' && req.previous_response_id.trim().length > 0) {
+    info.reason = 'previous_response_id';
+    info.threadContinue = true;
+    return { body, info };
+  }
+  const pinChars = relocateOpenAIPins(req);
+  if (pinChars > 0) info.pinChars = pinChars;
+  const pinBody = pinChars > 0
+    ? new TextEncoder().encode(JSON.stringify(req))
+    : body;
 
   // Normalize input to an array; preserve original string for wrap-back if needed.
   const inputWasString = typeof req.input === 'string';

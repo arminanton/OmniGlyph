@@ -22,6 +22,9 @@ import type { TransformOptions } from './core/transform.js';
 import { resolveOpenAIApiKey } from './node-auth.js';
 import { createFailureWriter } from './failure-writer.js';
 import { skipReasonTag } from './log-tags.js';
+import { decompressNodeRequestBody } from './node-decompress.js';
+import { chatCompletionsUrl } from './core/messages-chat-bridge.js';
+import { writeUpgradeRequired } from './warp/connect.js';
 import {
   parseExportArgv,
   runExportCore,
@@ -54,6 +57,14 @@ import { resolveLocale, resolveDashLocale, t } from './i18n/index.js';
  *  existence under this root before enabling any run button. */
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+const DEFAULT_NODE_MAX_REQUEST_BYTES = 64 << 20;
+
+function parseMaxRequestBytes(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+
 /** Runtime config. The core transform tuning comes from DEFAULTS in
  *  transform.ts; startup knobs cover deployment plus emergency GPT scope
  *  control. No CLI flags beyond --help/--version. */
@@ -65,7 +76,7 @@ export interface RuntimeConfig {
    *  (e.g. reaching the dashboard from another device / the host of a container). */
   host: string;
   upstream: string;
-  openAIUpstream: string;
+  openAIUpstream?: string;
   openAIApiKey?: string;
   provider?: 'cloudflare-ai-gateway';
   gatewayBaseUrl?: string;
@@ -74,6 +85,8 @@ export interface RuntimeConfig {
   /** Persist 4xx request bodies to disk for debugging. Off unless
    *  OMNIGLYPH_DEBUG_CAPTURE_4XX=1. */
   captureErrorReqBody: boolean;
+  /** Max inbound request body bytes buffered for compression on loopback. */
+  maxRequestBytes?: number;
 }
 
 export interface NodeTransformOptionsInput {
@@ -175,6 +188,7 @@ export function parseCli(argv: string[]): RuntimeConfig {
     // Off by default: 4xx request bodies hold full prompts + any secrets in
     // context. Opt in for debugging only.
     captureErrorReqBody: process.env.OMNIGLYPH_DEBUG_CAPTURE_4XX === '1',
+    maxRequestBytes: parseMaxRequestBytes(process.env.OMNIGLYPH_MAX_REQUEST_BYTES),
   };
 }
 
@@ -1013,6 +1027,15 @@ async function main(): Promise<void> {
           process.env.OMNIGLYPH_FAILURE_DIR ?? path.join(path.dirname(opts.eventsFile), 'failures'),
           Math.max(1, Number(process.env.OMNIGLYPH_FAILURE_MAX_MB ?? 100)) * 1024 * 1024,
         ),
+    maxRequestBytes: opts.maxRequestBytes ?? (
+      (opts.host === '127.0.0.1' || opts.host === 'localhost' || opts.host === '::1')
+        ? DEFAULT_NODE_MAX_REQUEST_BYTES
+        : undefined
+    ),
+    oversizedBodyPolicy: (opts.host === '127.0.0.1' || opts.host === 'localhost' || opts.host === '::1')
+      ? 'passthrough'
+      : 'reject',
+    decompressRequestBody: decompressNodeRequestBody,
     // Per-request transform options:
     //   1. Runtime kill switch — when the dashboard "passthrough" toggle
     //      is off, force compress=false so /v1/messages forwards
@@ -1141,6 +1164,11 @@ async function main(): Promise<void> {
   });
 
   // IPv6 literals need bracket notation to form a valid URL (http://[::1]:47821).
+  server.on('connection', (socket) => socket.setNoDelay(true));
+  // Reject direct WebSocket upgrades (e.g. Codex CLI pointed straight at
+  // OmniGlyph via a custom base URL) with HTTP 426 so the client immediately
+  // falls back to full-context HTTP SSE instead of hanging or retrying.
+  server.on('upgrade', (_req, socket) => writeUpgradeRequired(socket));
   const displayHost = opts.host.includes(':') ? `[${opts.host}]` : opts.host;
   const isLoopbackHost =
     opts.host === '127.0.0.1' || opts.host === 'localhost' || opts.host === '::1';

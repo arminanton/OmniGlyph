@@ -17,6 +17,7 @@ import {
   buildBaselineCountTokensBody,
   buildCacheablePrefixCountTokensBody,
   isThreadContinuation,
+  isResponsesContinuation,
 } from './measurement.js';
 import type { Message, Usage } from './types.js';
 import { dropThinkingBlocks } from './history.js';
@@ -38,6 +39,10 @@ export {
   withClientToolRoundShape,
 };
 
+
+export type DecompressRequestResult =
+  | { ok: true; bytes: Uint8Array }
+  | { ok: false; reason: 'unsupported' | 'too_large' | 'invalid' };
 export interface ProxyConfig {
   /** 'cloudflare-ai-gateway': routes both families through gatewayBaseUrl;
    *  OpenAI paths drop the `/v1` prefix to match gateway shape. */
@@ -78,6 +83,9 @@ export interface ProxyConfig {
    *  keeps the previous request per session in RAM and calls this ONLY when a
    *  request fails (status >= 400) or the thinking-signature heal fired. */
   onFailureCapture?: (c: FailureCapture) => void;
+  maxRequestBytes?: number;
+  oversizedBodyPolicy?: 'reject' | 'passthrough';
+  decompressRequestBody?: (encoding: string, body: Uint8Array, maxBytes: number) => DecompressRequestResult | Promise<DecompressRequestResult>;
 }
 
 export interface ProxyEvent {
@@ -131,6 +139,86 @@ function readModelField(body: Uint8Array): string | null {
   }
 }
 
+/** Responses defaults to non-streaming when `stream` is absent. */
+function readStreamField(body: Uint8Array): boolean {
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(body)) as { stream?: unknown };
+    return parsed.stream === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Read only a bounded clone of a request while leaving its original body
+ * untouched for streaming passthrough. */
+async function readBoundedClone(req: Request): Promise<Uint8Array | null> {
+  const reader = req.clone().body?.getReader();
+  if (!reader) return new Uint8Array();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total <= MODEL_SNIFF_MAX_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MODEL_SNIFF_MAX_BYTES) return null;
+      chunks.push(value);
+    }
+    const body = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      body.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return body;
+  } catch {
+    return null;
+  } finally {
+    void reader.cancel().catch(() => undefined);
+  }
+}
+
+/** Read only a bounded clone of a bypassed JSON request. Bypass must keep the
+ * original body byte-for-byte, but Responses telemetry still needs to know
+ * whether a headerless Codex reply is SSE or JSON. */
+async function readStreamFieldFromClone(
+  req: Request,
+  decompressRequestBody?: ProxyConfig['decompressRequestBody'],
+): Promise<boolean> {
+  const raw = await readBoundedClone(req);
+  if (raw === null) return false;
+  const encodings = parseContentEncodings(req.headers.get('content-encoding'));
+  if (encodings.length === 0) return readStreamField(raw);
+  const decoded = await decompressInboundBody(
+    encodings,
+    raw,
+    MODEL_SNIFF_MAX_BYTES,
+    decompressRequestBody,
+  );
+  return decoded.ok && readStreamField(decoded.bytes);
+}
+
+// Claude Code only admits gateway-discovered ids beginning with "claude" or
+// "anthropic". Prefix provider ids for discovery, then remove that compatibility
+// prefix before OMNIGLYPH_MODELS matching and upstream routing.
+const CLAUDE_GATEWAY_MODEL_PREFIX = 'claude-';
+
+function claudeGatewayModelId(model: string): string {
+  if (model.startsWith('claude-') || model.startsWith('anthropic')) return model;
+  return CLAUDE_GATEWAY_MODEL_PREFIX + model;
+}
+
+function resolveClaudeGatewayModelId(model: string | null): string | undefined {
+  if (!model?.startsWith(CLAUDE_GATEWAY_MODEL_PREFIX)) return undefined;
+  const providerModel = model.slice(CLAUDE_GATEWAY_MODEL_PREFIX.length);
+  return providerModel.includes('/') ? providerModel : undefined;
+}
+
+function routedModelDisplayName(model: string, route: 'openai' | 'cloudflare'): string {
+  if (route === 'cloudflare' && /kimi-k3/i.test(model)) return 'Kimi K3 (Cloudflare)';
+  return `${model} (${route === 'cloudflare' ? 'Cloudflare' : 'OpenAI'})`;
+}
+
 /** Gzip via CompressionStream — available in Node 18+ and Cloudflare Workers. */
 async function gzipBytes(body: Uint8Array): Promise<Uint8Array> {
   // Cast: TS doesn't model Response(Uint8Array) even though it works in both runtimes.
@@ -143,6 +231,263 @@ async function gzipBytes(body: Uint8Array): Promise<Uint8Array> {
 
 /** sha256[0..8] hex of a byte buffer. */
 async function sha8Bytes(body: Uint8Array): Promise<string> {
+  return (await sha256Bytes(body)).slice(0, 8);
+}
+
+const MODEL_SNIFF_MAX_BYTES = 1 << 20;
+export const DEFAULT_MAX_REQUEST_BYTES = 16 << 20;
+
+function resolveMaxRequestBytes(configured: number | undefined): number {
+  if (configured === undefined) return DEFAULT_MAX_REQUEST_BYTES;
+  if (!Number.isSafeInteger(configured) || configured <= 0) return DEFAULT_MAX_REQUEST_BYTES;
+  return configured;
+}
+
+function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
+
+type BoundedBody =
+  | { ok: true; bytes: Uint8Array<ArrayBuffer> }
+  | { ok: false; observedBytes: number; declaredBytes?: number; restoredBody?: BodyInit | null };
+
+async function readBodyBounded(
+  req: Request,
+  limit: number,
+  restoreOnOverflow = false,
+): Promise<BoundedBody> {
+  const declaredRaw = req.headers.get('content-length');
+  const declared = declaredRaw === null ? NaN : Number(declaredRaw);
+  const declaredBytes = Number.isFinite(declared) && declared >= 0 ? declared : undefined;
+  if (declaredBytes !== undefined && declaredBytes > limit) {
+    return { ok: false, observedBytes: 0, declaredBytes, ...(restoreOnOverflow ? { restoredBody: req.body } : {}) };
+  }
+  const body = req.body;
+  if (!body) return { ok: true, bytes: new Uint8Array(0) };
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > limit) {
+        if (!restoreOnOverflow) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, observedBytes: total, ...(declaredBytes !== undefined ? { declaredBytes } : {}) };
+        }
+        chunks.push(value);
+        let index = 0;
+        const restored = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (index < chunks.length) {
+              const chunk = chunks[index]!;
+              chunks[index] = undefined as unknown as Uint8Array;
+              index++;
+              controller.enqueue(chunk);
+              return;
+            }
+            try {
+              for (;;) {
+                const { done: nextDone, value: nextValue } = await reader.read();
+                if (nextDone) { controller.close(); return; }
+                if (nextValue && nextValue.byteLength > 0) { controller.enqueue(nextValue); return; }
+              }
+            } catch (err) { controller.error(err); }
+          },
+          cancel(reason) { chunks.length = 0; return reader.cancel(reason); },
+        });
+        return { ok: false, observedBytes: total, ...(declaredBytes !== undefined ? { declaredBytes } : {}), restoredBody: restored };
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  }
+  return { ok: true, bytes: concatChunks(chunks, total) };
+}
+
+async function sniffPrefixRestoringBody(
+  req: Request,
+  maxPrefix: number,
+): Promise<{ prefix: Uint8Array<ArrayBuffer>; body: BodyInit | null }> {
+  const body = req.body;
+  if (!body) return { prefix: new Uint8Array(0), body: null };
+  const reader = body.getReader();
+  const prefixChunks: Uint8Array[] = [];
+  let total = 0;
+  let exhausted = false;
+  try {
+    while (total < maxPrefix) {
+      const { done, value } = await reader.read();
+      if (done) { exhausted = true; break; }
+      if (!value || value.byteLength === 0) continue;
+      prefixChunks.push(value);
+      total += value.byteLength;
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  }
+  const prefix = concatChunks(prefixChunks, total);
+  if (exhausted) return { prefix, body: prefix };
+  const restored = new ReadableStream<Uint8Array>({
+    start(controller) { for (const chunk of prefixChunks) controller.enqueue(chunk); },
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) { controller.close(); return; }
+        if (value && value.byteLength > 0) controller.enqueue(value);
+      } catch (err) { controller.error(err); }
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+  return { prefix, body: restored };
+}
+const MAX_CONTENT_ENCODING_LAYERS = 3;
+
+function parseContentEncodings(header: string | null): string[] {
+  if (!header) return [];
+  return header
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part.length > 0 && part !== 'identity');
+}
+
+/** Bounded decompression via the Web `DecompressionStream` API (gzip/deflate).
+ *  Stops reading as soon as output crosses `maxBytes` so a zip bomb cannot
+ *  blow the proxy's memory ceiling. */
+async function decompressWebStreamBounded(
+  format: 'gzip' | 'deflate' | 'deflate-raw',
+  body: Uint8Array,
+  maxBytes: number,
+): Promise<DecompressRequestResult> {
+  const ds = new DecompressionStream(format);
+  const writer = ds.writable.getWriter();
+  // Write in the background and suppress secondary write errors when the reader
+  // cancels early (too_large) or aborts on malformed input; the reader surfaces
+  // the actual failure below.
+  const writeDone = writer
+    .write(body as BufferSource)
+    .then(() => writer.close())
+    .catch(() => undefined);
+  const reader = ds.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, reason: 'too_large' };
+      }
+      chunks.push(value);
+    }
+    return { ok: true, bytes: concatChunks(chunks, total) };
+  } catch {
+    return { ok: false, reason: 'invalid' };
+  } finally {
+    await writeDone;
+  }
+}
+
+/** Decode one or more inbound `Content-Encoding` layers in reverse order
+ *  (RFC 9110) with every layer bounded to `maxBytes`. Uses Web
+ *  `DecompressionStream` for gzip/deflate and delegates others (e.g. `zstd`
+ *  from Codex CLI ChatGPT-auth requests) to the host runtime hook. */
+async function decompressInboundBody(
+  encodings: string[],
+  raw: Uint8Array,
+  maxBytes: number,
+  decompressRequestBody?: ProxyConfig['decompressRequestBody'],
+): Promise<DecompressRequestResult> {
+  if (encodings.length > MAX_CONTENT_ENCODING_LAYERS) {
+    return { ok: false, reason: 'unsupported' };
+  }
+  let current = raw;
+  for (let i = encodings.length - 1; i >= 0; i--) {
+    const rawEnc = encodings[i]!;
+    const enc = rawEnc === 'x-gzip' ? 'gzip' : rawEnc === 'x-deflate' ? 'deflate' : rawEnc;
+    if (enc === 'gzip' || enc === 'deflate' || enc === 'deflate-raw') {
+      const res = await decompressWebStreamBounded(enc, current, maxBytes);
+      if (!res.ok) return res;
+      current = res.bytes;
+    } else if (decompressRequestBody) {
+      const res = await decompressRequestBody(enc, current, maxBytes);
+      if (!res.ok) return res;
+      if (res.bytes.byteLength > maxBytes) return { ok: false, reason: 'too_large' };
+      current = res.bytes;
+    } else {
+      return { ok: false, reason: 'unsupported' };
+    }
+  }
+  return { ok: true, bytes: current };
+}
+
+/** Minimum buffered JSON body size before spending CPU to gzip an outbound POST. */
+export const GZIP_UPSTREAM_MIN_BYTES = 16 * 1024;
+
+const MAX_GZIP_SUPPORT_ENTRIES = 128;
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === '::1' || host === '[::1]' || host === '0.0.0.0') return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(host)) return true;
+  // IPv4-mapped IPv6 loopback (URL normalizes 127.x.x.x to hex 7fxx:xxxx).
+  if (/^\[?::ffff:(?:127(?:\.\d{1,3}){3}|7f[0-9a-f]{2}:[0-9a-f]{1,4})\]?$/.test(host)) return true;
+  return false;
+}
+
+/**
+ * Capability cache key for outbound gzip, or null when the target should never
+ * be gzipped (invalid URL, non-HTTP(S), or loopback where CPU cost beats wire savings).
+ * Keeps distinct provider routes behind shared gateways separate while collapsing
+ * per-model Gemini suffixes so one probe covers every model on that route.
+ */
+export function gzipCapabilityKey(upstreamUrl: string): string | null {
+  try {
+    const url = new URL(upstreamUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (isLoopbackHost(url.hostname)) return null;
+    const normalizedPath = url.pathname
+      .replace(/\/models\/[^/]+$/, '/models')
+      .replace(/:[^/]+$/, '');
+    return `${url.origin}${normalizedPath}`;
+  } catch {
+    return null;
+  }
+}
+
+/** True when an outbound request is eligible to try gzip on the wire. */
+export function shouldGzipUpstreamRequest(
+  upstreamUrl: string,
+  method: string,
+  headers: Headers,
+  body: unknown,
+): body is Uint8Array {
+  if (method !== 'POST') return false;
+  if (!(body instanceof Uint8Array) || body.byteLength < GZIP_UPSTREAM_MIN_BYTES) return false;
+  if (headers.has('content-encoding')) return false;
+  const ct = headers.get('content-type')?.toLowerCase() ?? '';
+  if (!ct.includes('json')) return false;
+  return gzipCapabilityKey(upstreamUrl) !== null;
+}
+
+/** SHA-256 hex of a byte buffer. */
+async function sha256Bytes(body: Uint8Array): Promise<string> {
   // Cast: Web Crypto accepts Uint8Array at runtime despite the BufferSource type.
   const digest = await crypto.subtle.digest('SHA-256', body as BufferSource);
   const bytes = new Uint8Array(digest);
@@ -189,7 +534,9 @@ function processSseEvent(
   if (openAIUsage) state.usage = openAIUsage;
   // OpenAI Responses API streams usage nested under `response` on the terminal
   // `response.completed` (or `.incomplete`) event — not at the top level.
-  if (event === 'response.completed' || event === 'response.incomplete') {
+  // Some SSE emitters omit the `event:` line and carry `type` inside the JSON payload.
+  const eventType = event || (typeof obj.type === 'string' ? obj.type : '');
+  if (eventType === 'response.completed' || eventType === 'response.incomplete') {
     const resp = obj.response as
       | { usage?: unknown; incomplete_details?: { reason?: unknown } }
       | undefined;
@@ -198,7 +545,7 @@ function processSseEvent(
     // Responses API has no stop_reason; normalize the terminal status/reason instead.
     const reason = resp?.incomplete_details?.reason;
     state.stopReason = typeof reason === 'string' ? reason
-      : event === 'response.incomplete' ? 'incomplete' : 'stop';
+      : eventType === 'response.incomplete' ? 'incomplete' : 'stop';
   }
   measureOpenAIChoices(obj, m);
   // OpenAI chat chunks: the final chunk carries choices[].finish_reason (earlier chunks ship null).
@@ -360,7 +707,7 @@ function readStopReasonFromJson(j: unknown): string | undefined {
  * Streams are scanned to EOF (final output_tokens is in message_delta; redacted_thinking
  * blocks can appear anywhere). 4xx bodies are capped at ERROR_BODY_MAX. 5xx is skipped.
  */
-function teeForUsage(res: Response): {
+function teeForUsage(res: Response, treatHeaderlessAsSse = false): {
   response: Response;
   usagePromise: Promise<Usage | undefined>;
   errorBodyPromise: Promise<string | undefined>;
@@ -437,7 +784,7 @@ function teeForUsage(res: Response): {
     let buf = '';
 
     try {
-      if (ct.includes('text/event-stream')) {
+      if (ct.includes('text/event-stream') || (ct === '' && treatHeaderlessAsSse)) {
         // Walk every SSE event to EOF — message_delta (final output_tokens) is last.
         const m: OutputMeasurement = {
           textChars: 0,
@@ -977,8 +1324,54 @@ function estimateWarmPrefixTokens(bodyIn: Uint8Array): number {
   return Math.ceil(truncated.byteLength / 4);
 }
 
+const CHATGPT_UPSTREAM = 'https://chatgpt.com';
+
+function extractHostname(hostHeader: string | null): string | null {
+  if (!hostHeader) return null;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    return end >= 0 ? trimmed.slice(1, end) : trimmed;
+  }
+  const colon = trimmed.indexOf(':');
+  return colon >= 0 ? trimmed.slice(0, colon) : trimmed;
+}
+
+function isChatGPTCodexPath(pathname: string): boolean {
+  return (
+    pathname === '/backend-api/codex/responses' ||
+    pathname === '/backend-api/codex/models' ||
+    pathname.startsWith('/backend-api/codex/models/')
+  );
+}
+
+/** Resolve the OpenAI/ChatGPT origin when the operator has not explicitly pinned
+ *  `OPENAI_UPSTREAM` or Cloudflare AI Gateway. Codex CLI authenticates against
+ *  `chatgpt.com/backend-api/codex/*` under ChatGPT OAuth and `api.openai.com`
+ *  under API keys, so routing by Host or `/backend-api/codex/*` lets both modes
+ *  work through `OmniGlyph warp -- codex` without manual upstream overrides. */
+function resolveOpenAIUpstream(
+  req: Request,
+  pathname: string,
+  openAIUpstream: string,
+  config: ProxyConfig,
+): string {
+  if (config.openAIUpstream || config.provider === 'cloudflare-ai-gateway') {
+    return openAIUpstream;
+  }
+  const host = extractHostname(req.headers.get('host'));
+  if (host === 'chatgpt.com' || isChatGPTCodexPath(pathname)) {
+    return CHATGPT_UPSTREAM;
+  }
+  return openAIUpstream;
+}
+
 /** Build the proxy fetch handler. */
 export function createProxy(config: ProxyConfig = {}) {
+  const modelRoutes = new Map<string, 'openai' | 'cloudflare'>();
+  const maxRequestBytes = resolveMaxRequestBytes(config.maxRequestBytes);
+  const oversizedBodyPolicy = config.oversizedBodyPolicy ?? 'reject';
   const routes = resolveUpstreams(config);
   const upstream = routes.anthropic;
   const openAIUpstream = routes.openai;
@@ -1083,8 +1476,8 @@ let responseContentType: string | undefined;
           } else {
             info.baselineProbeStatus = 'ok';
           }
-          if (threadContinue) info.threadContinue = true;
         }
+        if (info && threadContinue) info.threadContinue = true;
         await config.onRequest?.({
           method: req.method,
           path: url.pathname,
@@ -1121,17 +1514,19 @@ let responseContentType: string | undefined;
     const codexUpstream = 'https://chatgpt.com';
     const googleUpstream = 'https://generativelanguage.googleapis.com';
     const antigravityUpstream = 'https://daily-cloudcode-pa.googleapis.com';
+    const bypassHeader = req.headers.get('x-omniglyph-bypass') ?? req.headers.get('x-pxpipe-bypass');
+    const bypass = bypassHeader !== null && !/^(?:0|false|off|no)$/i.test(bypassHeader.trim());
 
     const upstreamBase = providerPrefixed
       ? passthroughUpstream
       : isCodex
-        ? codexUpstream
+        ? resolveOpenAIUpstream(req, url.pathname, openAIUpstream, config)
         : isAntigravity
           ? antigravityUpstream
           : isGoogle
             ? googleUpstream
             : isOpenAIPath
-              ? openAIUpstream
+              ? resolveOpenAIUpstream(req, url.pathname, openAIUpstream, config)
               : upstream;
 
     let bodyOut: BodyInit | null;
@@ -1153,9 +1548,69 @@ let responseContentType: string | undefined;
     // bills the server-held thread too, so the pair is not a counterfactual.
     let threadContinue = false;
     let responsesStreaming = false;
+    let inboundBodyDecoded = false;
+    const inboundEncodings = parseContentEncodings(req.headers.get('content-encoding'));
 
-    if (isMessages || isOpenAIChat || isOpenAIResponses || isAntigravity || isGoogle) {
-      const bodyIn = new Uint8Array(await req.arrayBuffer());
+    if (bypass && isOpenAIResponses) {
+      responsesStreaming = await readStreamFieldFromClone(req, config.decompressRequestBody);
+    }
+
+    if ((isMessages || isOpenAIChat || isOpenAIResponses || isAntigravity || isGoogle) && !bypass) {
+      const isBypass = isOpenAIResponses && bypass;
+      const canStreamOversized =
+        !isBypass &&
+        oversizedBodyPolicy === 'passthrough' &&
+        !(isMessages && modelRoutes.size > 0);
+      const bounded = await readBodyBounded(req, maxRequestBytes, canStreamOversized);
+      if (!bounded.ok) {
+        if (canStreamOversized) {
+          bodyOut = bounded.restoredBody ?? null;
+        } else {
+          const message = `request body exceeds the ${maxRequestBytes}-byte OmniGlyph limit (${bounded.declaredBytes !== undefined ? `declared ${bounded.declaredBytes}` : `read ${bounded.observedBytes}`} bytes)`;
+          const err = isMessages ? { type: 'error', error: { type: 'request_too_large', message } } : { error: { type: 'request_too_large', message } };
+          fire(413, undefined, message);
+          return new Response(JSON.stringify(err), { status: 413, headers: { 'content-type': 'application/json' } });
+        }
+      } else {
+        let bodyIn: Uint8Array = bounded.bytes;
+        let skipTransformReason: string | undefined;
+        if (inboundEncodings.length > 0) {
+          const decoded = await decompressInboundBody(inboundEncodings, bounded.bytes, maxRequestBytes, config.decompressRequestBody);
+          if (decoded.ok) {
+            bodyIn = decoded.bytes;
+            inboundBodyDecoded = true;
+          } else if (decoded.reason === 'too_large') {
+            if (canStreamOversized) {
+              skipTransformReason = 'body_too_large';
+            } else {
+              const message = `decompressed request body exceeds the ${maxRequestBytes}-byte OmniGlyph limit (compressed ${bounded.bytes.byteLength})`;
+              const err = isMessages ? { type: 'error', error: { type: 'request_too_large', message } } : { error: { type: 'request_too_large', message } };
+              fire(413, undefined, message);
+              return new Response(JSON.stringify(err), { status: 413, headers: { 'content-type': 'application/json' } });
+            }
+          } else {
+            skipTransformReason = decoded.reason === 'unsupported' ? 'unsupported_encoding' : 'invalid_encoding';
+          }
+        }
+        if (skipTransformReason) {
+          bodyOut = bounded.bytes as unknown as BodyInit;
+          reqBodyBytes = bounded.bytes;
+          if (bounded.bytes.byteLength > 0) {
+            reqBodySha256 = await sha256Bytes(bounded.bytes);
+            reqBodySha8 = reqBodySha256.slice(0, 8);
+          }
+          info = {
+            compressed: false,
+            reason: skipTransformReason,
+            origChars: 0,
+            compressedChars: 0,
+            imageCount: 0,
+            imageBytes: 0,
+            staticChars: 0,
+            dynamicChars: 0,
+            dynamicBlockCount: 0,
+          };
+        } else {
       originalBody = bodyIn;
       rawClientBody = bodyIn;
       try {
@@ -1236,6 +1691,7 @@ let responseContentType: string | undefined;
           const ctBody = buildBaselineCountTokensBody(bodyIn);
           if (ctBody) {
             const ctHeaders = stripApiKeyOnlyBetas(applyGatewayHeaders(filterHeaders(req.headers, STRIP_REQ_HEADERS)));
+            ctHeaders.delete('content-encoding');
             ctHeaders.set('content-type', 'application/json');
             if (config.apiKey) ctHeaders.set('x-api-key', config.apiKey);
             // Mirror the actual outbound request base+path: count_tokens lives at
@@ -1255,6 +1711,9 @@ let responseContentType: string | undefined;
               );
             }
           }
+        } else if (isOpenAIResponses) {
+          responsesStreaming = readStreamField(bodyIn);
+          threadContinue = isResponsesContinuation(bodyIn);
         }
       } catch (e) {
         fire(502, undefined, `transform_error: ${(e as Error).message}`);
@@ -1263,12 +1722,47 @@ let responseContentType: string | undefined;
           headers: { 'content-type': 'application/json' },
         });
       }
+        }
+      }
+    } else if (req.method === 'POST') {
+      // The model lives in the body, not the path, so read it here too or the
+      // dashboard row has a blank Model and token columns. Label only: the body
+      // is forwarded byte-for-byte, no transform, no baseline probe, no
+      // accounting change. Never overwrite a model already recovered from the
+      // path — Google routes name it there and carry no body `model`.
+      //
+      // This route also carries uploads and audio, so buffer only what can
+      // plausibly be a JSON request naming a model: declared JSON, declared
+      // length under the cap. Anything else streams and shows a blank Model, as
+      // before. A missing content-length is not evidence of a big body —
+      // chunked clients omit it — so only an explicit over-cap declaration
+      // disqualifies.
+      // A declared length over the sniff cap still disqualifies early, but it is
+      // no longer the only bound: an undeclared or under-declared body used to
+      // reach `arrayBuffer()` and buffer without limit. Now the read itself stops
+      // at the cap and the untouched remainder streams on, so the model label is
+      // best-effort and the memory cost is fixed either way.
+      const declaredType = req.headers.get('content-type') ?? '';
+      const declaredLength = Number(req.headers.get('content-length') ?? NaN);
+      const worthSniffing =
+        declaredType.toLowerCase().includes('json') &&
+        inboundEncodings.length === 0 &&
+        !(Number.isFinite(declaredLength) && declaredLength > MODEL_SNIFF_MAX_BYTES);
+      if (worthSniffing) {
+        const sniffCap = Math.min(MODEL_SNIFF_MAX_BYTES, maxRequestBytes);
+        const { prefix, body: restoredBody } = await sniffPrefixRestoringBody(req, sniffCap);
+        requestModel ??= readModelField(prefix) ?? undefined;
+        bodyOut = restoredBody;
+      } else {
+        bodyOut = req.body; // pass through unchanged, model stays unknown
+      }
     } else {
       bodyOut = req.body; // pass through unchanged
     }
 
     const outHeaders = filterHeaders(req.headers, STRIP_REQ_HEADERS);
-    if (isOpenAIPath) {
+    if (inboundBodyDecoded) outHeaders.delete('content-encoding');
+    if (isOpenAIPath && !isCodex) {
       outHeaders.delete('x-api-key');
       const anthropicHeaders: string[] = [];
       outHeaders.forEach((_value, name) => {
@@ -1440,7 +1934,7 @@ let responseContentType: string | undefined;
 
     // Tee: client gets one side; scanner reads the other for usage/measurement/error body.
     const { response: teed, usagePromise, errorBodyPromise, measurementPromise, stopReasonPromise } =
-      teeForUsage(upstreamRes);
+      teeForUsage(upstreamRes, isOpenAIResponses && responsesStreaming);
 
     // Fire event in background once all four resolve (all share the same stream read).
     void Promise.all([
