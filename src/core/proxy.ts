@@ -670,6 +670,9 @@ function extractAntigravityModel(bodyBytes: Uint8Array): string | undefined {
   return undefined;
 }
 
+const ANTHROPIC_BEARER_RE = /^Bearer\s+sk-ant-/i;
+const ANTHROPIC_KEY_RE = /^sk-ant-/i;
+
 function isCanonicalOpenAIPath(pathname: string, headers: Headers, hasOpenAIKey: boolean): boolean {
   const isModelsPath = pathname === '/v1/models' || pathname.startsWith('/v1/models/');
   // `/v1/models` exists on BOTH APIs, so it is routed by auth style — but an
@@ -1170,8 +1173,25 @@ export function createProxy(config: ProxyConfig = {}) {
 
     const outHeaders = filterHeaders(req.headers, STRIP_REQ_HEADERS);
     if (isOpenAIPath) {
+      outHeaders.delete('x-api-key');
+      const anthropicHeaders: string[] = [];
+      outHeaders.forEach((_value, name) => {
+        if (name.toLowerCase().startsWith('anthropic-')) anthropicHeaders.push(name);
+      });
+      for (const name of anthropicHeaders) outHeaders.delete(name);
+      if (ANTHROPIC_BEARER_RE.test(outHeaders.get('authorization') ?? '')) {
+        outHeaders.delete('authorization');
+      }
       if (config.openAIApiKey) outHeaders.set('authorization', `Bearer ${config.openAIApiKey}`);
-    } else if (config.apiKey && (!providerPrefixed || url.pathname.startsWith('/anthropic/')) && !isGoogle && !isAntigravity && !isCodex) {
+    } else if (isGoogle || isAntigravity || isCodex) {
+      // Inbound non-Anthropic credential is preserved; never forward an Anthropic key/OAuth bearer.
+      if (ANTHROPIC_BEARER_RE.test(outHeaders.get('authorization') ?? '')) {
+        outHeaders.delete('authorization');
+      }
+      if (ANTHROPIC_KEY_RE.test(outHeaders.get('x-api-key') ?? '')) {
+        outHeaders.delete('x-api-key');
+      }
+    } else if (config.apiKey && (!providerPrefixed || url.pathname.startsWith('/anthropic/'))) {
       outHeaders.set('x-api-key', config.apiKey);
     }
 
