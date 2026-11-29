@@ -89,6 +89,7 @@ export interface RecentRow {
   session_saved_so_far_delta?: number;
   img_id?: number;
   img_ids?: number[];
+  thread_continue?: boolean;
 }
 
 /** /api/sessions.json payload. */
