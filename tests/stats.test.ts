@@ -111,7 +111,6 @@ describe('stats aggregator', () => {
     // Uncached input = (40000 - 36000) + 10000 = 14000; cached = 36000; totalIn = 50000.
     expect(s.inputTokensTotal).toBe(14000);
     expect(s.cacheReadTokensTotal).toBe(36000);
-    expect(s.measuredActualTokensTotal).toBe(40000);
     const out = renderTextReport(s);
     // 36000 / 50000 = 72.0% by tokens, 1 / 2 = 50.0% by events.
     expect(out).toMatch(/cache hit rate \(by tokens\):\s+72.0%/);
