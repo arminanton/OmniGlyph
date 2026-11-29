@@ -63,7 +63,7 @@ const APPENDED_SYSTEM_SENTINEL = 'APPENDED_SYSTEM_SENTINEL_keep_live_text';
 const BASE_SYSTEM_SENTINEL = 'BASE_SYSTEM_SENTINEL_image_me';
 const LARGE_SYSTEM_CHARS = 80_000;
 
-async function drive(path: string, body: string): Promise<any> {
+async function drive(path: string, body: string, extraHeaders: Record<string, string> = {}): Promise<any> {
   const cap = fakeUpstream();
   const proxy = createProxy({
     upstream: 'http://anthropic.test', apiKey: 'sk-ant',
@@ -72,7 +72,7 @@ async function drive(path: string, body: string): Promise<any> {
   });
   const res = await proxy(
     new Request(`http://localhost${path}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body,
+      method: 'POST', headers: { 'content-type': 'application/json', ...extraHeaders }, body,
     }),
   );
   await res.text();
@@ -133,6 +133,119 @@ describe('design: SYSTEM PROMPT imaging (Anthropic)', () => {
     expect(imageCount(out)).toBeGreaterThan(0);
     expect(hay).not.toContain(BASE_SYSTEM_SENTINEL);
     expect(JSON.stringify(out.system ?? '')).toContain(APPENDED_SYSTEM_SENTINEL);
+    expect(hay).toContain('LIVE_QUESTION here');
+  });
+  it('images intermediate unmarked system blocks inside the cached prefix (OpenCode shape)', async () => {
+    const out = await drive(
+      '/v1/messages',
+      JSON.stringify({
+        model: 'claude-fable-5',
+        max_tokens: 16,
+        system: [
+          {
+            type: 'text',
+            text: 'core harness prompt instructions for opencode',
+            cache_control: { type: 'ephemeral' },
+          },
+          {
+            type: 'text',
+            text: 'intermediate model identity section\n- Name: Claude Fable 5',
+          },
+          {
+            type: 'text',
+            text: 'intermediate project instructions payload ' + big(LARGE_SYSTEM_CHARS),
+          },
+          {
+            type: 'text',
+            text: 'trailing cached worktree guidance note',
+            cache_control: { type: 'ephemeral' },
+          },
+        ],
+        messages: [{ role: 'user', content: 'LIVE_QUESTION here' }],
+      }),
+    );
+    const hay = JSON.stringify(out);
+    expect(imageCount(out)).toBeGreaterThan(0);
+    expect(out.system).toHaveLength(1);
+    expect(out.system[0].text).toContain("OmniGlyph (this user's local proxy)");
+    expect(hay).not.toContain('core harness prompt instructions');
+    expect(hay).not.toContain('intermediate model identity section');
+    expect(hay).not.toContain('intermediate project instructions payload');
+    expect(hay).not.toContain('trailing cached worktree guidance note');
+    const userContent = out.messages[0].content as any[];
+    const images = userContent.filter((b: any) => b.type === 'image');
+    expect(images[images.length - 1].cache_control).toEqual({ type: 'ephemeral' });
+    expect(hay).toContain('LIVE_QUESTION here');
+  });
+
+  it('images intermediate cached-prefix blocks while keeping trailing appended blocks live', async () => {
+    const out = await drive(
+      '/v1/messages',
+      JSON.stringify({
+        model: 'claude-fable-5',
+        max_tokens: 16,
+        system: [
+          {
+            type: 'text',
+            text: 'core harness prompt instructions',
+            cache_control: { type: 'ephemeral' },
+          },
+          {
+            type: 'text',
+            text: 'intermediate cached instructions payload ' + big(LARGE_SYSTEM_CHARS),
+          },
+          {
+            type: 'text',
+            text: 'last cached system block note',
+            cache_control: { type: 'ephemeral' },
+          },
+          {
+            type: 'text',
+            text: APPENDED_SYSTEM_SENTINEL,
+          },
+        ],
+        messages: [{ role: 'user', content: 'LIVE_QUESTION here' }],
+      }),
+    );
+    const hay = JSON.stringify(out);
+    expect(imageCount(out)).toBeGreaterThan(0);
+    expect(hay).not.toContain('core harness prompt instructions');
+    expect(hay).not.toContain('intermediate cached instructions payload');
+    expect(hay).not.toContain('last cached system block note');
+    expect(Array.isArray(out.system)).toBe(true);
+    expect(out.system[out.system.length - 1]).toEqual({ type: 'text', text: APPENDED_SYSTEM_SENTINEL });
+    expect(hay).toContain('LIVE_QUESTION here');
+  });
+
+  it('keeps leading OAuth identity live and strips leading billing block before a cached block', async () => {
+    const oauthIdentity = "You are Claude Code, Anthropic's official CLI for Claude.";
+    const billing = 'x-anthropic-billing-header: cc_version=2.1.281; cc_prev_req=req_00000001; cch=07295';
+    const out = await drive(
+      '/v1/messages',
+      JSON.stringify({
+        model: 'claude-fable-5',
+        max_tokens: 16,
+        system: [
+          { type: 'text', text: billing },
+          { type: 'text', text: oauthIdentity },
+          {
+            type: 'text',
+            text: BASE_SYSTEM_SENTINEL + big(LARGE_SYSTEM_CHARS),
+            cache_control: { type: 'ephemeral' },
+          },
+          { type: 'text', text: APPENDED_SYSTEM_SENTINEL },
+        ],
+        messages: [{ role: 'user', content: 'LIVE_QUESTION here' }],
+      }),
+      { authorization: 'Bearer sk-ant-oat01-test' },
+    );
+    const hay = JSON.stringify(out);
+    expect(imageCount(out)).toBeGreaterThan(0);
+    expect(hay).not.toContain(BASE_SYSTEM_SENTINEL);
+    expect(Array.isArray(out.system)).toBe(true);
+    expect(out.system[0]).toEqual({ type: 'text', text: oauthIdentity });
+    expect(JSON.stringify(out.system)).toContain('x-anthropic-billing-header:');
+    expect(JSON.stringify(out.system)).toContain(APPENDED_SYSTEM_SENTINEL);
     expect(hay).toContain('LIVE_QUESTION here');
   });
 });
