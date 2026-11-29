@@ -1172,6 +1172,76 @@ async function recordSessionIdentity(
   info.sessionKeySource = fromClient ? 'client' : cwd ? 'cwd' : 'anchor';
 }
 
+/**
+ * True when the first message carries a `<system-reminder>` block — the
+ * envelope Claude Code uses to inject CLAUDE.md project instructions. Such a
+ * message must never be rendered to pixels: imaged rules read as description
+ * rather than instruction, so the model stops obeying them mid-session.
+ */
+export function firstMessageHasSystemReminder(messages: Message[] | undefined): boolean {
+  const first = (messages ?? [])[0];
+  if (!first) return false;
+  const has = (s: unknown) => typeof s === 'string' && s.includes('<system-reminder>');
+  if (has(first.content)) return true;
+  if (Array.isArray(first.content)) {
+    for (const block of first.content) {
+      if (block && (block as any).type === 'text' && has((block as any).text)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Index of the last message containing an Anthropic server-side `compaction`
+ * block, or -1 if none exists. The API drops all content blocks prior to the
+ * last compaction block, so any imaged slab placed before it is lost and
+ * history collapse must not absorb it.
+ */
+export function lastCompactionMessageIndex(messages: Message[] | undefined): number {
+  const list = messages ?? [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const content = list[i]?.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (block && typeof block === 'object' && 'type' in block && block.type === 'compaction') {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Index of the user message where OmniGlyph can safely splice the imaged slab:
+ * the first user message after the last server-side `compaction` block (or
+ * the first user message overall when no compaction block is present).
+ * Returns -1 when no such user message exists.
+ */
+export function findSlabUserIndex(messages: Message[] | undefined): number {
+  const list = messages ?? [];
+  const start = lastCompactionMessageIndex(list) + 1;
+  for (let i = start; i < list.length; i++) {
+    if (list[i]?.role === 'user') return i;
+  }
+  return -1;
+}
+
+/** Body of the first `<tag>…</tag>` pair, or undefined when unpaired.
+ *  Scanned by index: a lazy `[\s\S]*?` span rescans the tail for every
+ *  candidate opening, so many openings and no closer costs quadratic time.
+ *  Tag names are ASCII literals, so lowercasing suffices for a
+ *  case-insensitive match. */
+function firstTagBody(text: string, tag: string): string | undefined {
+  const open = `<${tag}>`;
+  const close = `</${tag}>`;
+  const haystack = text.toLowerCase();
+  const start = haystack.indexOf(open);
+  if (start < 0) return undefined;
+  const end = haystack.indexOf(close, start + open.length);
+  if (end < 0) return undefined;
+  return text.slice(start + open.length, end);
+}
+
 /** Parse structured fields from the dynamic slab for telemetry. Read-only. */
 export function extractEnvFields(dynamicText: string): EnvFields {
   const out: EnvFields = {};
@@ -1214,6 +1284,36 @@ function stripBillingLine(text: string): { kept: string | null; body: string } {
     return { kept: first, body: nl === -1 ? '' : text.slice(nl + 1) };
   }
   return { kept: null, body: text };
+}
+/** Strip the per-turn billing line directly from `req.system` without rewriting
+ *  the rest of the system prompt (used when static slab imaging cannot run). */
+function stripBillingLineFromSystem(system: SystemField | undefined): {
+  system: SystemField | undefined;
+  billingLine: string | null;
+} {
+  if (typeof system === 'string') {
+    const r = stripBillingLine(system);
+    if (r.kept === null) return { system, billingLine: null };
+    return { system: r.body.trim() ? r.body : undefined, billingLine: r.kept };
+  }
+  if (!Array.isArray(system)) return { system, billingLine: null };
+  let kept: string | null = null;
+  let changed = false;
+  const next: Array<TextBlock | ImageBlock> = [];
+  for (const blk of system) {
+    if (blk && typeof blk === 'object' && blk.type === 'text' && typeof blk.text === 'string') {
+      const r = stripBillingLine(blk.text);
+      if (r.kept !== null) {
+        kept ??= r.kept;
+        changed = true;
+        if (r.body.trim() !== '') next.push({ ...blk, text: r.body });
+        continue;
+      }
+    }
+    next.push(blk);
+  }
+  if (!changed) return { system, billingLine: null };
+  return { system: next.length > 0 ? next : undefined, billingLine: kept };
 }
 
 /** Extract the `# Environment` markdown section Claude Code injects into its
@@ -1676,16 +1776,25 @@ async function runHistoryCollapseAndFinalize(
         o.priorWarmTokens, o.priorWarmImageTokens, true, g.maxChars, tier,
       );
     };
-    // No protectedPrefix here: this path runs only when the slab did NOT image
-    // (it stays as text in req.system), so there is no slab message to shield —
-    // collapsing from the head is correct.
+    const lastCompactionIdx = lastCompactionMessageIndex(req.messages);
+    const compactionProtectedPrefix =
+      lastCompactionIdx >= 0
+        ? (() => {
+            const postCompactionUserIdx = findSlabUserIndex(req.messages);
+            return postCompactionUserIdx >= 0 ? postCompactionUserIdx + 1 : req.messages.length;
+          })()
+        : 0;
+    const protectedPrefix = Math.max(
+      firstMessageHasSystemReminder(req.messages) ? 1 : 0,
+      compactionProtectedPrefix,
+    );
     const tuning = historyGridTuning(info);
     const { messages: newMessages, info: histInfo } = await collapseHistory(
       req.messages,
       historyProfitable,
       {
         ...o.anthropicHistory,
-        cols: o.cols, protectedPrefix: 0, reflow: o.reflow,
+        cols: o.cols, protectedPrefix, reflow: o.reflow,
         preserveReminderText: o.compressSystem === false,
         denseCols: page.cols, denseCharsPerImage: page.charsPerImage, maxHeightPx: page.maxHeightPx,
         separateAdjacentToolPairs: o.separateAdjacentToolPairs,
@@ -1971,6 +2080,20 @@ export async function transformRequest(
     return { body, info };
   }
 
+  // Static slab images live inside a user message after the last compaction
+  // block (Anthropic drops blocks before compaction and rejects images in
+  // req.system). Without a valid target user message, leave req.system as text.
+  const slabUserIdx = !keepSystemText ? findSlabUserIndex(req.messages) : -1;
+  if (!keepSystemText && slabUserIdx < 0) {
+    info.reason = 'no_user_message';
+    const finalized = await runHistoryCollapseAndFinalize(req, info, o, opts, droppedCodepoints, tier, page);
+    if (finalized.collapsed) {
+      info.compressed = true;
+      return { body: finalized.body, info };
+    }
+    return { body, info };
+  }
+
   // Break-even check guards even the slab (rare edge: tiny tool docs + tiny slab < 10k chars).
   // numCols clamped to 2000 px width cap; falls back to 1 if even 2 cols would exceed it.
   const numCols = Math.min(
@@ -2144,9 +2267,8 @@ export async function transformRequest(
       // original tools untouched).
       req.system = sysTail.length > 0 ? sysTail : undefined;
 
-      const firstUserIdx = (req.messages ?? []).findIndex((m) => m.role === 'user');
-      if (firstUserIdx >= 0) {
-        const m = req.messages![firstUserIdx]!;
+      if (slabUserIdx >= 0) {
+        const m = req.messages![slabUserIdx]!;
         const existing = Array.isArray(m.content)
           ? m.content
           : [{ type: 'text' as const, text: m.content }];
@@ -2249,11 +2371,18 @@ export async function transformRequest(
         // slab text, so redact-mode masks must be applied here too (hits already
         // counted at the slab guard above; this call is redaction-only).
         const slabFactSheet = factSheetText(guardImagedText(combinedRaw).text);
+        let leadEnd = 0;
+        while (leadEnd < processedExisting.length) {
+          const blk = processedExisting[leadEnd];
+          if (!blk || typeof blk !== 'object' || !('type' in blk) || blk.type !== 'tool_result') break;
+          leadEnd++;
+        }
         m.content = [
+          ...processedExisting.slice(0, leadEnd),
           ...imageBlocks,
           ...(slabFactSheet ? [{ type: 'text' as const, text: slabFactSheet }] : []),
           { type: 'text' as const, text: '[End of rendered context.]' },
-          ...processedExisting,
+          ...processedExisting.slice(leadEnd),
         ];
       }
     } // keepSystemText: system field, first-message layout, and reminders untouched
@@ -2468,7 +2597,7 @@ export async function transformRequest(
         o.priorWarmTokens, o.priorWarmImageTokens, true, g.maxChars, tier,
       );
     };
-    const slabAnchorIdx = (req.messages ?? []).findIndex((m) => m.role === 'user');
+    const slabAnchorIdx = findSlabUserIndex(req.messages);
     const tuning = historyGridTuning(info);
     const { messages: newMessages, info: histInfo } = await collapseHistory(
       req.messages,
