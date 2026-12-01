@@ -97,6 +97,13 @@ export interface HistoryCollapseOptions {
   /** Standing limit on history images emitted per request. */
   imageBudget?: number;
   /** Re-cut grid for page fill instead of append-only freeze when cache is dead. */
+  /** Wire-cap headroom with EVERY client image already deducted. Client images
+   *  inside the collapsed range leave the wire with their messages, so the
+   *  collapse credits them back: the effective budget for a range ending at
+   *  `len` is min(imageBudget, wireHeadroom + client images in the range).
+   *  Without the credit, each new screenshot shrank the budget by one, moved
+   *  the trim point and re-rendered (re-keyed) the whole history. Default ∞. */
+  wireHeadroom?: number;
   packFill?: boolean;
   /** Sticky lower bound for the freeze step, in messages. */
   minFreezeStep?: number;
@@ -104,6 +111,23 @@ export interface HistoryCollapseOptions {
 
 export const ANTHROPIC_MAX_IMAGES = 100;
 export const ANTHROPIC_HISTORY_IMAGE_BUDGET = 80;
+
+/** Image blocks a message carries, top-level and inside tool_results. */
+function messageImageCount(m: Message): number {
+  if (!Array.isArray(m.content)) return 0;
+  let n = 0;
+  for (const blk of m.content) {
+    const t = (blk as { type?: string } | null)?.type;
+    if (t === 'image') n++;
+    else if (t === 'tool_result') {
+      const inner = (blk as ToolResultBlock).content;
+      if (Array.isArray(inner)) {
+        for (const ib of inner) if ((ib as { type?: string } | null)?.type === 'image') n++;
+      }
+    }
+  }
+  return n;
+}
 
 export const HISTORY_DEFAULTS: HistoryCollapseOptions = {
   keepTail: 4,
@@ -160,13 +184,10 @@ export interface HistoryCollapseInfo {
     | 'over_budget'
     | 'secret_kept_text';
   /** Live credentials the secret guard found across the collapsed chunk
-   *  renders (see guardImagedText / OMNIGLYPH_GUARD_SECRETS). Present whenever
-   *  the guard ran and found something, whether it aborted the collapse
-   *  (mode=text, reason='secret_kept_text') or redacted it in place
-   *  (mode=redact). Mirrors TransformInfo.secretHits for the other three
-   *  imaging lanes (slab, reminder, tool_result); summed into TransformInfo
-   *  by both collapseHistory call sites in transform.ts. */
+   *  renders (see guardImagedText / OMNIGLYPH_GUARD_SECRETS). */
   secretHits?: number;
+  /** Client image blocks inside the collapsed range, now off the wire. */
+  collapsedNativeImages?: number;
   /** Dropped codepoints from the history render, merged into the
    *  transform-wide map by the caller. */
   droppedChars: number;
@@ -687,28 +708,44 @@ export async function collapseHistory(
     return { messages, info };
   }
 
-  const budget = Math.max(1, o.imageBudget ?? ANTHROPIC_HISTORY_IMAGE_BUDGET);
-  const pageChars = o.denseCharsPerImage ?? DENSE_CONTENT_CHARS_PER_IMAGE;
-
+  const costBudget = Math.max(1, o.imageBudget ?? ANTHROPIC_HISTORY_IMAGE_BUDGET);
+  const wireHeadroom = o.wireHeadroom ?? Infinity;
+  const pageChars = Math.max(1, o.denseCharsPerImage ?? DENSE_CONTENT_CHARS_PER_IMAGE);
   const msgLen: number[] = [];
+  const nativeImg: number[] = [];
   for (let i = protectedPrefix; i < collapseLen; i++) {
+    nativeImg.push(messageImageCount(messages[i]!));
     const seg = messagesToHistorySegments(messages, i + 1, i).text;
     msgLen.push(seg.length === 0 ? 0 : seg.length + 2);
   }
-  const sumLen = (from: number, to: number): number => {
+  const sumOf = (arr: readonly number[], from: number, to: number): number => {
     let n = 0;
-    for (let i = from; i < to; i++) n += msgLen[i]!;
+    for (let i = from; i < to; i++) n += arr[i]!;
     return n;
   };
+  const sumLen = (from: number, to: number): number => sumOf(msgLen, from, to);
+  // Image budget for collapsing messages [protectedPrefix, len).
+  const budgetFor = (len: number): number =>
+    Math.min(costBudget, wireHeadroom + sumOf(nativeImg, 0, len - protectedPrefix));
   const perfectPages = Math.ceil(sumLen(0, msgLen.length) / pageChars);
-  if (perfectPages > budget) {
+  if (perfectPages > budgetFor(collapseLen)) {
     let acc = 0;
     let k = 0;
-    while (k < msgLen.length && acc + msgLen[k]! <= budget * pageChars) {
+    while (
+      k < msgLen.length &&
+      acc + msgLen[k]! <= budgetFor(protectedPrefix + k + 1) * pageChars
+    ) {
       acc += msgLen[k]!;
       k++;
     }
-    const trimmedLen = findClosedPrefixBoundary(messages, protectedPrefix + k, o.separateAdjacentToolPairs) + 1;
+    let trimmedLen = findClosedPrefixBoundary(messages, protectedPrefix + k, o.separateAdjacentToolPairs) + 1;
+    // Snapping back to a closed boundary un-collapses messages, and any client
+    // images they carry return to the wire. Re-check against the smaller credit.
+    const fits = (len: number): boolean =>
+      sumLen(0, len - protectedPrefix) <= budgetFor(len) * pageChars;
+    while (trimmedLen - protectedPrefix >= o.minCollapsePrefix && !fits(trimmedLen)) {
+      trimmedLen = findClosedPrefixBoundary(messages, trimmedLen - 1, o.separateAdjacentToolPairs) + 1;
+    }
     if (trimmedLen - protectedPrefix < o.minCollapsePrefix) {
       info.reason = 'over_budget';
       return { messages, info };
@@ -717,6 +754,8 @@ export async function collapseHistory(
     msgLen.length = collapseLen - protectedPrefix;
     info.budgetTrimmed = true;
   }
+  const budget = budgetFor(collapseLen);
+  info.collapsedNativeImages = sumOf(nativeImg, 0, collapseLen - protectedPrefix);
 
   // Exclude slab messages (protectedPrefix) from serialization.
   const text = messagesToHistoryText(messages, collapseLen, protectedPrefix);

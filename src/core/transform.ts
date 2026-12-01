@@ -687,6 +687,10 @@ export interface TransformInfo {
   imageSourceTexts?: Array<string | undefined>;
   reminderImgs?: number;
   toolResultImgs?: number;
+  /** Client images that sat inside the collapsed history range. The collapse
+   *  replaces those messages, so these images are no longer on the wire and
+   *  {@link imageHeadroom} gives their slots back. */
+  collapsedNativeImages?: number;
   /** Chars of tool docs moved to the system-text Tool Reference (not imaged). */
   toolDocsChars?: number;
   /** Tools left untouched because the tool-search beta manages them
@@ -1799,17 +1803,24 @@ export function imageHeadroom(info: TransformInfo): number {
     ANTHROPIC_MAX_IMAGES -
       HISTORY_IMAGE_SAFETY_MARGIN -
       info.imageCount -
-      (info.nativeImages ?? 0),
+      (info.nativeImages ?? 0) +
+      (info.collapsedNativeImages ?? 0),
   );
 }
 
 function historyGridTuning(
   info: TransformInfo,
-): { imageBudget: number; packFill: boolean; minFreezeStep: number } {
-  const headroom = imageHeadroom(info);
-  const imageBudget = Math.max(1, Math.min(ANTHROPIC_HISTORY_IMAGE_BUDGET, headroom));
+): { imageBudget: number; wireHeadroom: number; packFill: boolean; minFreezeStep: number } {
+  // The cost guard and the wire cap are passed separately: the collapse credits
+  // the wire cap with the client images it removes, which it alone can count.
+  const wireHeadroom = Math.max(1, imageHeadroom(info));
   const session = noteHistoryRequest(info.sessionKey ?? info.firstUserSha8);
-  return { imageBudget, packFill: session.cold, minFreezeStep: session.minFreezeStep };
+  return {
+    imageBudget: ANTHROPIC_HISTORY_IMAGE_BUDGET,
+    wireHeadroom,
+    packFill: session.cold,
+    minFreezeStep: session.minFreezeStep,
+  };
 }
 
 /**
@@ -1872,6 +1883,7 @@ async function runHistoryCollapseAndFinalize(
         denseCols: page.cols, denseCharsPerImage: page.charsPerImage, maxHeightPx: page.maxHeightPx,
         separateAdjacentToolPairs: o.separateAdjacentToolPairs,
         imageBudget: tuning.imageBudget,
+        wireHeadroom: tuning.wireHeadroom,
         packFill: tuning.packFill,
         minFreezeStep: tuning.minFreezeStep,
       },
@@ -1899,6 +1911,7 @@ async function runHistoryCollapseAndFinalize(
         info.collapsedChars = histInfo.collapsedChars;
         info.collapsedImages = histInfo.collapsedImages;
         info.imageCount += histInfo.collapsedImages;
+        info.collapsedNativeImages = histInfo.collapsedNativeImages;
         info.imageBytes += histInfo.collapsedImageBytes;
         info.imagePixels = (info.imagePixels ?? 0) + histInfo.collapsedImagePixels;
         (info.imagePngs ??= []).push(...histInfo.collapsedPngs);
@@ -2695,6 +2708,7 @@ export async function transformRequest(
         denseCols: page.cols, denseCharsPerImage: page.charsPerImage, maxHeightPx: page.maxHeightPx,
         separateAdjacentToolPairs: o.separateAdjacentToolPairs,
         imageBudget: tuning.imageBudget,
+        wireHeadroom: tuning.wireHeadroom,
         packFill: tuning.packFill,
         minFreezeStep: tuning.minFreezeStep,
       },
@@ -2722,6 +2736,7 @@ export async function transformRequest(
         info.collapsedChars = histInfo.collapsedChars;
         info.collapsedImages = histInfo.collapsedImages;
         info.imageCount += histInfo.collapsedImages;
+        info.collapsedNativeImages = histInfo.collapsedNativeImages;
         info.imageBytes += histInfo.collapsedImageBytes;
         info.imagePixels = (info.imagePixels ?? 0) + histInfo.collapsedImagePixels;
         // Register the rendered (colored) history PNGs into the dashboard image ring
