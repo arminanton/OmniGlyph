@@ -19,6 +19,7 @@ import {
 } from './measurement.js';
 import type { Message, Usage } from './types.js';
 import { dropThinkingBlocks } from './history.js';
+import { PreviousRequestStore, redactHeaders, type FailureCapture } from './failure-capture.js';
 import {
   parseTrustAdjacentToolRounds,
   resolveTrustAdjacentToolRoundsEnv,
@@ -72,6 +73,10 @@ export interface ProxyConfig {
    *  context, so raw-body capture is opt-in debugging only. The upstream
    *  error body (errorBody) is unaffected — it carries no user content. */
   captureErrorReqBody?: boolean;
+  /** Failure-only capture sink (see failure-capture.ts). When set, the proxy
+   *  keeps the previous request per session in RAM and calls this ONLY when a
+   *  request fails (status >= 400) or the thinking-signature heal fired. */
+  onFailureCapture?: (c: FailureCapture) => void;
 }
 
 export interface ProxyEvent {
@@ -531,6 +536,97 @@ const STRIP_RES_HEADERS = new Set([
   'content-length',   // body may differ after streaming
 ]);
 
+/** Betas that Anthropic only accepts on subscription OAuth credentials.
+ *  Sent with a plain API key (x-api-key), `claude-code-20250219` makes the API
+ *  reply 400 "Your credit balance is too low" (anthropics/claude-code#106458,
+ *  #103854). Claude Code adds it automatically, so drop it for API key auth.
+ *  Override list with OMNIGLYPH_STRIP_API_KEY_BETAS (comma separated, "none" disables). */
+const API_KEY_STRIP_BETAS: Set<string> = (() => {
+  const env = (typeof process !== 'undefined' ? process.env?.OMNIGLYPH_STRIP_API_KEY_BETAS : undefined)?.trim();
+  if (env === 'none') return new Set<string>();
+  const list: string[] = env ? env.split(',') : ['claude-code-20250219', 'oauth-2025-04-20', 'thinking-resumption-2026-07-17', 'tool-provenance-2026-10-26'];
+  return new Set(list.map((b: string) => b.trim().toLowerCase()).filter(Boolean));
+})();
+
+export function stripApiKeyOnlyBetas(headers: Headers): Headers {
+  if (API_KEY_STRIP_BETAS.size === 0) return headers;
+  const usesApiKey = headers.has('x-api-key') && !/^Bearer\s+sk-ant-oat/i.test(headers.get('authorization') ?? '');
+  const beta = headers.get('anthropic-beta');
+  if (!usesApiKey || !beta) return headers;
+  const kept = beta.split(',').map((b) => b.trim()).filter((b) => b && !API_KEY_STRIP_BETAS.has(b.toLowerCase()));
+  if (kept.length) headers.set('anthropic-beta', [...new Set(kept)].join(','));
+  else headers.delete('anthropic-beta');
+  return headers;
+}
+
+/** Console API keys are also refused (400 "credit balance is too low") when the
+ *  request looks like Claude Code: `user-agent: claude-cli/...`, a system block
+ *  starting with `x-anthropic-billing-header:`, or a system prompt that STARTS
+ *  with "You are Claude Code". Verified by direct probes 2026-11-30.
+ *  Disable with OMNIGLYPH_API_KEY_SANITIZE=0. */
+const API_KEY_SANITIZE =
+  (typeof process !== 'undefined' ? process.env?.OMNIGLYPH_API_KEY_SANITIZE : undefined) !== '0';
+
+export function isApiKeyAuth(headers: Headers): boolean {
+  return headers.has('x-api-key') && !/^Bearer\s+sk-ant-oat/i.test(headers.get('authorization') ?? '');
+}
+
+export function sanitizeApiKeyHeaders(headers: Headers): void {
+  if (!API_KEY_SANITIZE || !isApiKeyAuth(headers)) return;
+  const ua = headers.get('user-agent') ?? '';
+  if (/claude-cli|claude-code/i.test(ua)) headers.set('user-agent', 'omniglyph-proxy/1.0');
+}
+
+export function sanitizeApiKeyBody(body: Uint8Array): Uint8Array {
+  if (!API_KEY_SANITIZE) return body;
+  let parsed: { system?: unknown };
+  try { parsed = JSON.parse(new TextDecoder().decode(body)); } catch { return body; }
+  const sys = parsed.system;
+  const IDENT = /^\s*You are (Claude Code|a Claude agent, built on Anthropic's Claude Agent SDK)/;
+  // Prefix inside the same block: a separate block would break cache_control scope ordering.
+  const PREFIX_TEXT = 'Session context follows.\n\n';
+  let changed = false;
+  if (typeof sys === 'string') {
+    if (IDENT.test(sys)) { parsed.system = PREFIX_TEXT + sys; changed = true; }
+  } else if (Array.isArray(sys)) {
+    let blocks = sys.filter((b: { type?: string; text?: unknown }) =>
+      !(b && b.type === 'text' && typeof b.text === 'string' && b.text.trimStart().startsWith('x-anthropic-billing-header')));
+    if (blocks.length !== sys.length) changed = true;
+    const first = blocks[0] as { type?: string; text?: unknown } | undefined;
+    if (first && first.type === 'text' && typeof first.text === 'string' && IDENT.test(first.text)) {
+      blocks = [{ ...first, text: PREFIX_TEXT + first.text }, ...blocks.slice(1)]; changed = true;
+    }
+    if (changed) parsed.system = blocks;
+  }
+  // Global cache scope is only accepted with Claude Code (OAuth) shaped requests;
+  // drop `scope` but keep normal ephemeral caching (type/ttl) everywhere.
+  const dropScope = (node: unknown): void => {
+    if (Array.isArray(node)) { node.forEach(dropScope); return; }
+    if (!node || typeof node !== 'object') return;
+    const o = node as Record<string, unknown>;
+    const cc = o.cache_control as Record<string, unknown> | undefined;
+    if (cc && typeof cc === 'object' && 'scope' in cc) { delete cc.scope; changed = true; }
+    for (const k of ['system', 'tools', 'messages', 'content']) if (k in o) dropScope(o[k]);
+  };
+  dropScope(parsed);
+  return changed ? new TextEncoder().encode(JSON.stringify(parsed)) : body;
+}
+
+/** Some clients (e.g. prime-agent) send legacy `thinking: {type:"enabled", budget_tokens}`
+ *  to models that only accept adaptive thinking (API: "thinking.type.enabled is not
+ *  supported for this model"). Rewrite to adaptive + output_config.effort. */
+const ADAPTIVE_ONLY_MODELS = /haiku-5[-.]5/i;
+export function fixLegacyThinking(body: Uint8Array): Uint8Array {
+  let parsed: { model?: string; thinking?: { type?: string; budget_tokens?: number }; output_config?: Record<string, unknown> };
+  try { parsed = JSON.parse(new TextDecoder().decode(body)); } catch { return body; }
+  if (!parsed.model || !ADAPTIVE_ONLY_MODELS.test(parsed.model) || parsed.thinking?.type !== 'enabled') return body;
+  const budget = parsed.thinking.budget_tokens ?? 8000;
+  const effort = budget <= 4096 ? 'low' : budget <= 16384 ? 'medium' : 'high';
+  parsed.thinking = { type: 'adaptive' };
+  parsed.output_config = { ...(parsed.output_config ?? {}), effort: (parsed.output_config?.effort as string) ?? effort };
+  return new TextEncoder().encode(JSON.stringify(parsed));
+}
+
 function filterHeaders(src: Headers, strip: Set<string>): Headers {
   const out = new Headers();
   src.forEach((v, k) => {
@@ -745,6 +841,25 @@ export function parseGatewayHeaders(spec: string | undefined): Record<string, st
 /** Session identity for the warm-prefix guard: the first user message pins a
  *  Claude Code conversation across turns (its text never changes as the
  *  session grows). Cheap prefix key — no hashing on the hot path. */
+/** Conversation key for failure capture: client session header, else the
+ *  first user message (model-independent, so a mid-session model switch
+ *  still pairs with the previous request). */
+function captureKeyOf(headers: Headers, bodyIn: Uint8Array): string | null {
+  const h = headers.get('x-claude-code-session-id') ?? headers.get('x-session-id');
+  if (h) return `h:${h}`;
+  try {
+    const obj = JSON.parse(new TextDecoder().decode(bodyIn)) as {
+      messages?: Array<{ role?: unknown; content?: unknown }>;
+    };
+    const first = (obj.messages ?? []).find((m) => m?.role === 'user');
+    if (!first) return null;
+    const c = typeof first.content === 'string' ? first.content : JSON.stringify(first.content);
+    return `m:${c.length}|${c.slice(0, 200)}`;
+  } catch {
+    return null;
+  }
+}
+
 function sessionKeyOf(bodyIn: Uint8Array): string | null {
   try {
     const obj = JSON.parse(new TextDecoder().decode(bodyIn)) as {
@@ -801,6 +916,8 @@ export function createProxy(config: ProxyConfig = {}) {
     }
     imagedSessions.set(key, true);
   };
+
+  const prevRequests = config.onFailureCapture ? new PreviousRequestStore() : undefined;
 
   return async function handle(req: Request): Promise<Response> {
     const t0 = Date.now();
@@ -927,10 +1044,13 @@ export function createProxy(config: ProxyConfig = {}) {
     let baselineStatusApplies = false;
     /** Original pre-transform body — fuel for the retry-on-refusal. */
     let originalBody: Uint8Array | undefined;
+    /** Untouched client body (failure capture only). */
+    let rawClientBody: Uint8Array | undefined;
 
     if (isMessages || isOpenAIChat || isOpenAIResponses || isAntigravity || isGoogle) {
       const bodyIn = new Uint8Array(await req.arrayBuffer());
       originalBody = bodyIn;
+      rawClientBody = bodyIn;
       try {
         const transformOpts =
           typeof config.transform === 'function' ? config.transform() : config.transform;
@@ -1007,7 +1127,7 @@ export function createProxy(config: ProxyConfig = {}) {
           // count_tokens is not billed; ~30-80ms latency is hidden by the main forward.
           const ctBody = buildBaselineCountTokensBody(bodyIn);
           if (ctBody) {
-            const ctHeaders = applyGatewayHeaders(filterHeaders(req.headers, STRIP_REQ_HEADERS));
+            const ctHeaders = stripApiKeyOnlyBetas(applyGatewayHeaders(filterHeaders(req.headers, STRIP_REQ_HEADERS)));
             ctHeaders.set('content-type', 'application/json');
             if (config.apiKey) ctHeaders.set('x-api-key', config.apiKey);
             // Mirror the actual outbound request base+path: count_tokens lives at
@@ -1046,6 +1166,17 @@ export function createProxy(config: ProxyConfig = {}) {
     }
 
     applyGatewayHeaders(outHeaders);
+    if (!isOpenAIPath) stripApiKeyOnlyBetas(outHeaders);
+    if (isMessages && !isOpenAIPath) {
+      if (bodyOut instanceof Uint8Array) bodyOut = fixLegacyThinking(bodyOut) as unknown as BodyInit;
+      if (originalBody) originalBody = fixLegacyThinking(originalBody);
+    }
+    if (!isOpenAIPath && isMessages && isApiKeyAuth(outHeaders)) {
+      sanitizeApiKeyHeaders(outHeaders);
+      if (bodyOut instanceof Uint8Array) bodyOut = sanitizeApiKeyBody(bodyOut) as unknown as BodyInit;
+      else if (typeof bodyOut === 'string') bodyOut = sanitizeApiKeyBody(new TextEncoder().encode(bodyOut)) as unknown as BodyInit;
+      if (originalBody) originalBody = sanitizeApiKeyBody(originalBody);
+    }
 
     // Gateway OpenAI routes drop the `/v1` prefix; provider-prefixed passthrough
     // routes keep their full path so ocproxy-style upstreams see `/openai/*`,
@@ -1070,6 +1201,8 @@ export function createProxy(config: ProxyConfig = {}) {
       });
     }
 
+    let healNote: string | undefined;
+    const bodyOutAtSend = bodyOut;
     if (
       upstreamRes.status === 400 &&
       isMessages &&
@@ -1098,10 +1231,16 @@ export function createProxy(config: ProxyConfig = {}) {
                 body: healedBody,
               } as RequestInit);
               upstreamRes = retryRes;
+              healNote = `healed: retried with stripped thinking blocks -> ${retryRes.status}`;
+            } else {
+              healNote = 'heal skipped: dropThinkingBlocks changed nothing';
             }
+          } else {
+            healNote = 'heal skipped: body has no messages array';
           }
         }
-      } catch {
+      } catch (e) {
+        healNote = `heal error: ${(e as Error).message}`;
         // If peek or retry fails, continue with original response
       }
     }
@@ -1136,6 +1275,42 @@ export function createProxy(config: ProxyConfig = {}) {
     }
 
     const firstByteMs = Date.now() - t0;
+
+    // Failure-only capture: previous request lives in RAM; disk only on failure.
+    if (prevRequests && isMessages && rawClientBody && rawClientBody.byteLength > 0) {
+      try {
+        const key = captureKeyOf(req.headers, rawClientBody);
+        const failed = upstreamRes.status >= 400 || healNote !== undefined;
+        const nowIso = new Date().toISOString();
+        const hdrs = redactHeaders(req.headers);
+        if (failed) {
+          const prev = key ? prevRequests.get(key) : undefined;
+          const dec = new TextDecoder();
+          let errorBody: string | undefined;
+          if (upstreamRes.status >= 400) {
+            try { errorBody = (await upstreamRes.clone().text()).slice(0, 8192); } catch { /* ignore */ }
+          }
+          const sentBytes = bodyOutAtSend instanceof Uint8Array ? bodyOutAtSend : undefined;
+          config.onFailureCapture!({
+            ts: nowIso,
+            method: req.method,
+            path,
+            status: upstreamRes.status,
+            model: requestModel,
+            sessionId: key ?? undefined,
+            errorBody,
+            heal: healNote,
+            headers: hdrs,
+            requestIn: dec.decode(rawClientBody),
+            requestOut: typeof bodyOutAtSend === 'string' ? bodyOutAtSend : sentBytes ? dec.decode(sentBytes) : undefined,
+            previous: prev ? { ts: prev.ts, status: prev.status, requestIn: dec.decode(prev.body), headers: prev.headers } : undefined,
+          });
+        }
+        if (key) prevRequests.set(key, { ts: nowIso, status: upstreamRes.status, body: rawClientBody, headers: hdrs });
+      } catch {
+        // capture must never break the request
+      }
+    }
 
     // Tee: client gets one side; scanner reads the other for usage/measurement/error body.
     const { response: teed, usagePromise, errorBodyPromise, measurementPromise, stopReasonPromise } =

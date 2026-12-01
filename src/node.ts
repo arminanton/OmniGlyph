@@ -20,6 +20,7 @@ import {
 } from './core/safety-policy.js';
 import type { TransformOptions } from './core/transform.js';
 import { resolveOpenAIApiKey } from './node-auth.js';
+import { createFailureWriter } from './failure-writer.js';
 import { skipReasonTag } from './log-tags.js';
 import {
   parseExportArgv,
@@ -1006,6 +1007,12 @@ async function main(): Promise<void> {
     openAIUpstream: opts.openAIUpstream,
     openAIApiKey: opts.openAIApiKey,
     captureErrorReqBody: opts.captureErrorReqBody,
+    onFailureCapture: process.env.OMNIGLYPH_FAILURE_CAPTURE === '0'
+      ? undefined
+      : createFailureWriter(
+          process.env.OMNIGLYPH_FAILURE_DIR ?? path.join(path.dirname(opts.eventsFile), 'failures'),
+          Math.max(1, Number(process.env.OMNIGLYPH_FAILURE_MAX_MB ?? 100)) * 1024 * 1024,
+        ),
     // Per-request transform options:
     //   1. Runtime kill switch — when the dashboard "passthrough" toggle
     //      is off, force compress=false so /v1/messages forwards
