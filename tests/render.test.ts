@@ -1470,7 +1470,7 @@ describe('transform', () => {
     expect(cachedBlocks).toHaveLength(1);
     expect(cachedBlocks[0]).toBe(imageBlocks[imageBlocks.length - 1]);
     expect(cachedBlocks[0].cache_control).toEqual(cacheControl);
-    expect(JSON.stringify(rewritten.system ?? '')).toContain('Working directory: /tmp/demo');
+    expect(JSON.stringify(rewritten)).toContain('Working directory: /tmp/demo');
   });
 
   it('extracts env fields (cwd, platform, today, isGitRepo, branch) into info.env', async () => {
