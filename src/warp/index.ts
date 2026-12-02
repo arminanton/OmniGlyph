@@ -169,7 +169,7 @@ export function createWarpRuntime(options: WarpRuntimeOptions): WarpRuntime {
     delete env.ANTHROPIC_UNIX_SOCKET;
     // Claude Code >= 2.1.281 keeps the conversation in a server-side Message
     // Thread on first-party sessions and sends only a delta
-    // (`thread: {type: "continue"}`). pxpipe never sees that history, so it
+    // (`thread: {type: "continue"}`). OmniGlyph never sees that history, so it
     // cannot image it. Hiding ANTHROPIC_BASE_URL is exactly what leaves threads
     // on under warp, so turn them off here. An explicit user value wins.
     env.CLAUDE_CODE_TETHER_LIVE ??= '0';

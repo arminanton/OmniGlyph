@@ -24,7 +24,7 @@ import { defaultRoutes } from '../src/warp/index.js';
 import { matchRoute, parseRoute } from '../src/warp/route.js';
 
 const realFetch = globalThis.fetch;
-const origModels = process.env.PXPIPE_MODELS;
+const origModels = process.env.OMNIGLYPH_MODELS;
 
 /** Synthetic valid JWT shape (header + payload + signature, inert content). */
 const CHATGPT_JWT = 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJjb2RleC11c2VyIn0.sig';
@@ -108,13 +108,13 @@ function sendConnectAndTlsUpgrade(
 }
 
 beforeEach(() => {
-  process.env.PXPIPE_MODELS = 'fable-5,gpt-5.6-sol,gemini-3.6-flash';
+  process.env.OMNIGLYPH_MODELS = 'fable-5,gpt-5.6-sol,gemini-3.6-flash';
 });
 
 afterEach(() => {
   globalThis.fetch = realFetch;
-  if (origModels === undefined) delete process.env.PXPIPE_MODELS;
-  else process.env.PXPIPE_MODELS = origModels;
+  if (origModels === undefined) delete process.env.OMNIGLYPH_MODELS;
+  else process.env.OMNIGLYPH_MODELS = origModels;
 });
 
 describe('Codex warp default routes', () => {
@@ -139,7 +139,7 @@ describe('WebSocket 426 fallback for Codex', () => {
   });
 
   it('rejects matched TLS WebSocket upgrades with HTTP 426 in warp and never contacts real upstream', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'pxpipe-codex-ws-'));
+    const dir = mkdtempSync(join(tmpdir(), 'omniglyph-codex-ws-'));
     dirs.push(dir);
     const ca = CertificateAuthority.loadOrCreate(dir);
     const diverts: Array<{ host: string; path: string; target: string }> = [];
@@ -180,7 +180,7 @@ describe('WebSocket 426 fallback for Codex', () => {
   });
 
   it('splices unmatched TLS WebSocket upgrades to the real upstream instead of returning 426', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'pxpipe-codex-ws-pass-'));
+    const dir = mkdtempSync(join(tmpdir(), 'omniglyph-codex-ws-pass-'));
     dirs.push(dir);
     const ca = CertificateAuthority.loadOrCreate(dir);
 
@@ -237,7 +237,7 @@ describe('WebSocket 426 fallback for Codex', () => {
   });
 
   it('rejects matched plain-HTTP forward-proxy WebSocket upgrades with 426 and forwards unmatched paths', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'pxpipe-codex-http-ws-'));
+    const dir = mkdtempSync(join(tmpdir(), 'omniglyph-codex-http-ws-'));
     dirs.push(dir);
     const ca = CertificateAuthority.loadOrCreate(dir);
 
@@ -731,7 +731,7 @@ describe('Inbound Content-Encoding decompression (zstd / gzip / brotli)', () => 
         headers: {
           'content-type': 'application/json',
           'content-encoding': 'zstd',
-          'x-pxpipe-bypass': '1',
+          'x-omniglyph-bypass': '1',
           authorization: `Bearer ${CHATGPT_JWT}`,
         },
         body: zstdBody,
@@ -764,7 +764,7 @@ describe('OpenAI Responses previous_response_id detection and dashboard warnings
     expect(new TextDecoder().decode(body)).toBe(deltaJson);
   });
 
-  it('marks threadContinue on proxy events and TrackEvents even when the model is not in PXPIPE_MODELS', async () => {
+  it('marks threadContinue on proxy events and TrackEvents even when the model is not in OMNIGLYPH_MODELS', async () => {
     const cap = captureEvent();
     globalThis.fetch = (async () =>
       new Response(
@@ -829,7 +829,7 @@ describe('OpenAI Responses previous_response_id detection and dashboard warnings
     });
     const html1 = renderRecentFragment((await dash.serveRecent().json()) as RecentPayload);
     expect(html1).toContain('previous_response_id');
-    expect(html1).toContain('pxpipe warp -- codex');
+    expect(html1).toContain('omniglyph warp -- codex');
     expect(html1).toContain('HTTP 426');
     expect(html1).not.toContain('CLAUDE_CODE_TETHER_LIVE');
     expect(html1).not.toContain('enable_request_compression');
@@ -884,7 +884,7 @@ describe('OpenAI Responses previous_response_id detection and dashboard warnings
   });
 
   it('preserves reason and thread_continue across DashboardState.replay()', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'pxpipe-codex-replay-'));
+    const dir = mkdtempSync(join(tmpdir(), 'omniglyph-codex-replay-'));
     try {
       const eventsFile = join(dir, 'events.jsonl');
       const lines = [

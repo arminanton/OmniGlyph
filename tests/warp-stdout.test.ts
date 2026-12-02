@@ -15,7 +15,7 @@ let helper: string;
 // process.stdout at startup, which would mark it non-blocking before the
 // helper gets a chance.
 beforeAll(() => {
-  root = mkdtempSync(join(tmpdir(), 'pxpipe-stdout-'));
+  root = mkdtempSync(join(tmpdir(), 'omniglyph-stdout-'));
   helper = join(root, 'stdout.mjs');
   const source = readFileSync(fileURLToPath(new URL('../src/warp/stdout.ts', import.meta.url)), 'utf8');
   writeFileSync(helper, transformSync(source, { loader: 'ts', format: 'esm' }).code);

@@ -654,7 +654,7 @@ interface SealedEpochMemo {
 
 /** Fewest history units one sealed epoch covers, which bounds how often seals happen. */
 const MIN_SEALED_EPOCH_UNITS = 8;
-const SEALED_EPOCH_DOMAIN = 'pxpipe/google-sealed-epoch/v1\n';
+const SEALED_EPOCH_DOMAIN = 'omniglyph/google-sealed-epoch/v1\n';
 const MAX_SEALED_EPOCH_CACHE = 2048;
 const sealedEpochEncoder = new TextEncoder();
 const sealedEpochCache = new Map<string, SealedEpochMemo>();

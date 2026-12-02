@@ -10,8 +10,8 @@
  * explicitly supports, so that shape appended the tail block and left the command
  * line sitting in the prompt.
  *
- * Observed before the fix, for `input: 'explain this function\n@pxpipe pin be concise'`:
- *   string input  -> "explain this function\n@pxpipe pin be concise\n\n<system-reminder>…"
+ * Observed before the fix, for `input: 'explain this function\n@omniglyph pin be concise'`:
+ *   string input  -> "explain this function\n@omniglyph pin be concise\n\n<system-reminder>…"
  *   array input   -> "explain this function"                        + the block
  *   chat messages -> "explain this function"                        + the block
  *
@@ -30,7 +30,7 @@ import { describe, expect, it } from 'vitest';
 
 import { relocateOpenAIPins } from '../src/core/pin.js';
 
-const PIN = '@pxpipe pin be concise, no walls of text';
+const PIN = '@omniglyph pin be concise, no walls of text';
 const PROSE = 'explain this function';
 
 /** Every string in a relocated request, so a leaked command cannot hide in one. */
@@ -44,10 +44,10 @@ describe('relocateOpenAIPins: the command is moved, not copied', () => {
     const chars = relocateOpenAIPins(req);
 
     expect(chars).toBeGreaterThan(0);
-    expect(req.input).not.toContain('@pxpipe pin');
+    expect(req.input).not.toContain('@omniglyph pin');
     expect(req.input).toContain(PROSE);
     expect(req.input).toContain('be concise, no walls of text'); // folded into the block
-    expect(req.input).toContain('[pxpipe pin]');
+    expect(req.input).toContain('[omniglyph pin]');
   });
 
   it('strips it from an array input (control: already worked)', () => {
@@ -57,9 +57,9 @@ describe('relocateOpenAIPins: the command is moved, not copied', () => {
     const chars = relocateOpenAIPins(req);
 
     expect(chars).toBeGreaterThan(0);
-    expect(allText(req)).not.toContain('@pxpipe pin');
+    expect(allText(req)).not.toContain('@omniglyph pin');
     expect(req.input[0]!.content[0]!.text).toBe(PROSE);
-    expect(req.input[0]!.content[1]!.text).toContain('[pxpipe pin]');
+    expect(req.input[0]!.content[1]!.text).toContain('[omniglyph pin]');
   });
 
   it('strips it from chat-completions messages (control: already worked)', () => {
@@ -67,18 +67,18 @@ describe('relocateOpenAIPins: the command is moved, not copied', () => {
     const chars = relocateOpenAIPins(req);
 
     expect(chars).toBeGreaterThan(0);
-    expect(allText(req)).not.toContain('@pxpipe pin');
+    expect(allText(req)).not.toContain('@omniglyph pin');
     expect(req.messages[0]!.content).toContain(PROSE);
   });
 
   it('strips a string input and the instructions that hold AGENTS.md', () => {
     const req: { instructions: string; input: string } = {
       instructions: `You are Codex.\n${PIN}`,
-      input: `${PROSE}\n@pxpipe pin use tabs`,
+      input: `${PROSE}\n@omniglyph pin use tabs`,
     };
     relocateOpenAIPins(req);
 
-    expect(allText(req)).not.toContain('@pxpipe pin');
+    expect(allText(req)).not.toContain('@omniglyph pin');
     expect(req.instructions).toContain('You are Codex.');
     // Both pins land in the one relocated block, file tier first (wire order).
     expect(req.input).toContain('be concise, no walls of text');

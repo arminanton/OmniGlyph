@@ -153,7 +153,7 @@ export interface TrackEvent {
   /** Why the baseline probe failed (HTTP status + error type, no raw body). Present only on failure. */
   baseline_probe_error?: string;
   /** Server-side delta continuation (Claude Message Thread `thread.type === "continue"`
-   *  or OpenAI Responses `previous_response_id`): only the new delta reached pxpipe,
+   *  or OpenAI Responses `previous_response_id`): only the new delta reached OmniGlyph,
    *  while upstream bills the server-held history. */
   thread_continue?: boolean;
 

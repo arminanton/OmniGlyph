@@ -1514,7 +1514,7 @@ let responseContentType: string | undefined;
     const codexUpstream = 'https://chatgpt.com';
     const googleUpstream = 'https://generativelanguage.googleapis.com';
     const antigravityUpstream = 'https://daily-cloudcode-pa.googleapis.com';
-    const bypassHeader = req.headers.get('x-omniglyph-bypass') ?? req.headers.get('x-pxpipe-bypass');
+    const bypassHeader = req.headers.get('x-omniglyph-bypass');
     const bypass = bypassHeader !== null && !/^(?:0|false|off|no)$/i.test(bypassHeader.trim());
 
     const upstreamBase = providerPrefixed

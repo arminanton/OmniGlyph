@@ -8,14 +8,14 @@ import { toTrackEvent } from '../src/core/tracker.js';
 // counterfactual for the whole request. Pairing them reported large "negative
 // savings" on every passthrough continue; the row must be marked 'partial'.
 
-let ambientPxpipeModels: string | undefined;
+let ambientOmniglyphModels: string | undefined;
 beforeAll(() => {
-  ambientPxpipeModels = process.env.PXPIPE_MODELS;
-  process.env.PXPIPE_MODELS = 'claude-fable-5,gpt-5.6-sol,gemini-3.6-flash';
+  ambientOmniglyphModels = process.env.OMNIGLYPH_MODELS;
+  process.env.OMNIGLYPH_MODELS = 'claude-fable-5,gpt-5.6-sol,gemini-3.6-flash';
 });
 afterAll(() => {
-  if (ambientPxpipeModels === undefined) delete process.env.PXPIPE_MODELS;
-  else process.env.PXPIPE_MODELS = ambientPxpipeModels;
+  if (ambientOmniglyphModels === undefined) delete process.env.OMNIGLYPH_MODELS;
+  else process.env.OMNIGLYPH_MODELS = ambientOmniglyphModels;
 });
 
 const enc = (o: unknown) => new TextEncoder().encode(JSON.stringify(o));

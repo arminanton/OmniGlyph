@@ -46,7 +46,7 @@ export function isThreadContinuation(bytes: BytesLike): boolean {
 
 /** True when an OpenAI Responses request continues a prior server-held response
  *  via `previous_response_id`. Like Claude Message Threads, only the new delta
- *  arrives while upstream bills the prior server-held state, so pxpipe cannot
+ *  arrives while upstream bills the prior server-held state, so OmniGlyph cannot
  *  image the history and must not treat the delta as a full-context turn. */
 export function isResponsesContinuation(bytes: BytesLike): boolean {
   try {

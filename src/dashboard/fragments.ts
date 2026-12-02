@@ -1038,7 +1038,7 @@ export function renderRecentFragment(p: RecentPayload, locale = 'en'): string {
           })
           .join('');
   // Server-side delta continues carry only the new turn: history lives
-  // upstream as text, out of pxpipe's reach, and the rows stay out of savings.
+  // upstream as text, out of OmniGlyph's reach, and the rows stay out of savings.
   const isResponsesPath = (p: string): boolean => /(?:^|\/)responses(?:$|\?)/.test(p);
   const responsesThreaded = rows.filter(
     (e) => e.thread_continue && (e.reason === 'previous_response_id' || isResponsesPath(e.path)),
@@ -1050,12 +1050,12 @@ export function renderRecentFragment(p: RecentPayload, locale = 'en'): string {
   const warnings: string[] = [];
   if (claudeThreaded > 0) {
     warnings.push(
-      `<div class="models-warning">⚠ ${claudeThreaded} of the last ${rows.length} requests were Claude Code <strong>Message Thread</strong> continues: only the new delta reached pxpipe, so history could not be imaged and these rows are left out of savings. Restart the session with <code>pxpipe warp -- claude</code> (this version turns threads off), or set <code>CLAUDE_CODE_TETHER_LIVE=0</code>.</div>`,
+      `<div class="models-warning">⚠ ${claudeThreaded} of the last ${rows.length} requests were Claude Code <strong>Message Thread</strong> continues: only the new delta reached OmniGlyph, so history could not be imaged and these rows are left out of savings. Restart the session with <code>omniglyph warp -- claude</code> (this version turns threads off), or set <code>CLAUDE_CODE_TETHER_LIVE=0</code>.</div>`,
     );
   }
   if (responsesThreaded > 0) {
     warnings.push(
-      `<div class="models-warning">⚠ ${responsesThreaded} of the last ${rows.length} requests carried OpenAI Responses <code>previous_response_id</code> deltas: only the new delta reached pxpipe, so history could not be imaged and these rows are left out of savings. Launch Codex with <code>pxpipe warp -- codex</code> (pxpipe rejects WebSocket upgrades with HTTP 426 so Codex falls back to full-context HTTP SSE), or disable server-side response chaining in the client.</div>`,
+      `<div class="models-warning">⚠ ${responsesThreaded} of the last ${rows.length} requests carried OpenAI Responses <code>previous_response_id</code> deltas: only the new delta reached OmniGlyph, so history could not be imaged and these rows are left out of savings. Launch Codex with <code>omniglyph warp -- codex</code> (OmniGlyph rejects WebSocket upgrades with HTTP 426 so Codex falls back to full-context HTTP SSE), or disable server-side response chaining in the client.</div>`,
     );
   }
   if (unsupportedEncoding > 0) {

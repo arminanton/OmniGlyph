@@ -58,7 +58,7 @@ export interface WarpHandlers {
   handleProxyUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
 }
 const UPGRADE_REQUIRED_BODY =
-  'WebSocket transport is not supported on diverted pxpipe routes; use HTTP SSE.\n';
+  'WebSocket transport is not supported on diverted OmniGlyph routes; use HTTP SSE.\n';
 const UPGRADE_REQUIRED_RESPONSE =
   `HTTP/1.1 426 Upgrade Required\r\n` +
   `Connection: close\r\n` +
@@ -71,7 +71,7 @@ const UPGRADE_REQUIRED_RESPONSE =
 /**
  * Answer a WebSocket upgrade on a diverted inference route with HTTP 426 so
  * clients like Codex CLI immediately fall back to stateless HTTP SSE instead
- * of streaming incremental deltas that pxpipe cannot image.
+ * of streaming incremental deltas that OmniGlyph cannot image.
  */
 export function writeUpgradeRequired(socket: Duplex): void {
   if (!socket.destroyed && socket.writable) {
@@ -235,7 +235,7 @@ export function createWarpHandlers(options: WarpHandlerOptions): WarpHandlers {
   };
 
   /**
-   * Matched inference routes speak HTTP SSE through pxpipe, so WebSocket
+   * Matched inference routes speak HTTP SSE through OmniGlyph, so WebSocket
    * upgrades on those paths get HTTP 426 (triggering Codex CLI's clean
    * fallback to stateless HTTP without burning retries). Unmatched upgrades --
    * such as Claude Code /remote-control pairing -- splice raw TLS directly to

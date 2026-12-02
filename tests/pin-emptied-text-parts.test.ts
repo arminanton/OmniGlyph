@@ -35,9 +35,9 @@ import { describe, expect, it } from 'vitest';
 import { relocateGooglePins, relocateOpenAIPins, stripPinCommands } from '../src/core/pin.js';
 import type { Message } from '../src/core/types.js';
 
-const CMD = '@pxpipe pin use tabs';
-const CONFIRMATION = '@pxpipe 1 pinned\nsession   (@pxpipe unpin <n>, or unpin all)\n\n1. use tabs';
-const PIN_BLOCK = /\[pxpipe pin\]/;
+const CMD = '@omniglyph pin use tabs';
+const CONFIRMATION = '@omniglyph 1 pinned\nsession   (@omniglyph unpin <n>, or unpin all)\n\n1. use tabs';
+const PIN_BLOCK = /\[omniglyph pin\]/;
 
 /** Every text a turn carries, in order. */
 const texts = (parts: unknown): string[] =>
