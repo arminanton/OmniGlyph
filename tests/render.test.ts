@@ -248,13 +248,17 @@ describe('renderer', () => {
     // encoder always writes filter type 0 (none) so the row body is just
     // the raw width bytes.
     const png = img.png;
+    const bitDepth = png[24]!;
+    const colorType = png[25]!;
     let pos = 8;
+    let plte: Uint8Array | null = null;
     const idats: Uint8Array[] = [];
     while (pos < png.length) {
       const len =
         (png[pos]! << 24) | (png[pos + 1]! << 16) | (png[pos + 2]! << 8) | png[pos + 3]!;
       const type = String.fromCharCode(png[pos + 4]!, png[pos + 5]!, png[pos + 6]!, png[pos + 7]!);
       const dataStart = pos + 8;
+      if (type === 'PLTE') plte = png.subarray(dataStart, dataStart + len);
       if (type === 'IDAT') idats.push(png.subarray(dataStart, dataStart + len));
       if (type === 'IEND') break;
       pos = dataStart + len + 4;
@@ -262,9 +266,6 @@ describe('renderer', () => {
     const concatenated = Buffer.concat(idats.map((u) => Buffer.from(u)));
     const inflated = zlib.inflateSync(concatenated);
 
-    // Decode: each row is 1 filter byte + width pixel bytes. We expect
-    // filter=0 (none) on every row from our encoder, so the pixel-byte
-    // index for (x, y) is `y * (width + 1) + 1 + x`.
     const width = img.width;
     const height = img.height;
     // Divider X: end of col 0's text area + half the gutter.
@@ -278,13 +279,26 @@ describe('renderer', () => {
     expect(dividerX).toBeLessThan(width);
 
     let midGrayRows = 0;
-    const rowStride = width + 1;
-    for (let y = 2; y < height - 2; y++) {
-      const px = inflated[y * rowStride + 1 + dividerX];
-      // GUTTER_DIVIDER_INK=64 pre-invert → 191 post-invert. Allow a small
-      // band in case the constant is tuned later — anywhere in [120, 230]
-      // is "mid-gray, not full ink, not background".
-      if (px !== undefined && px >= 120 && px <= 230) midGrayRows++;
+    if (colorType === 3 && plte) {
+      const rowInStride = 1 + Math.ceil((width * bitDepth) / 8);
+      const mask = (1 << bitDepth) - 1;
+      const pxPerByte = 8 / bitDepth;
+      for (let y = 2; y < height - 2; y++) {
+        const byteVal = inflated[y * rowInStride + 1 + Math.floor(dividerX / pxPerByte)]!;
+        const shift = 8 - bitDepth * ((dividerX % pxPerByte) + 1);
+        const idx = (byteVal >> shift) & mask;
+        const px = plte[idx * 3];
+        if (px !== undefined && px >= 120 && px <= 230) midGrayRows++;
+      }
+    } else {
+      const rowStride = width + 1;
+      for (let y = 2; y < height - 2; y++) {
+        const px = inflated[y * rowStride + 1 + dividerX];
+        // GUTTER_DIVIDER_INK=64 pre-invert → 191 post-invert. Allow a small
+        // band in case the constant is tuned later — anywhere in [120, 230]
+        // is "mid-gray, not full ink, not background".
+        if (px !== undefined && px >= 120 && px <= 230) midGrayRows++;
+      }
     }
     // Most rows at the divider column should be mid-gray. The inset trims a
     // few top/bottom pixels and there might be glyph encroachments on a
