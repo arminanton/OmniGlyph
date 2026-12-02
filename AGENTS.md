@@ -69,3 +69,8 @@ npx vitest run tests/<file>.test.ts # focused run while iterating
 | `docs/benchmarks/BENCHMARKS.md` | methodology + every result table |
 | `docs/ROADMAP.md` | work queue and measured-decision log |
 | `benchmarks/README.md` | how the harnesses prove the savings |
+
+## Branching & Workspace Hygiene
+
+- `main` tracks upstream (`diegosouzapw/OmniGlyph`); **`live`** is the default and production branch deployed to the local proxy daemon.
+- Keep **1 canonical clone per host**, **max 2 parallel temporary `git worktree`s** (commit, push, and `git worktree remove` right after merge), **max 2 runtime builds (`active` + `1 rollback`)**, and **no uncommitted production edits**.

@@ -71,3 +71,14 @@ Results append to `benchmarks/*/results/*.jsonl` — never edit those by hand.
    commits, PRs, or the CHANGELOG.
 6. **Docs integrity is a test.** Moving/renaming a doc requires updating every
    relative link — `npx vitest run tests/docs-integrity.test.ts` must pass.
+
+## Branching, Deployment & Workspace Garbage Collection
+
+- **Branch model (`arminanton/OmniGlyph`):**
+  - `main`: stays synced with upstream (`diegosouzapw/OmniGlyph`).
+  - `live` (GitHub default): production/live branch. All local fixes, upstream ports, and the local proxy daemon build deploy strictly from clean committed `live`.
+- **Single-clone & GC rules (strict):**
+  1. **1 canonical clone per repo per host.**
+  2. **Max 2 temporary `git worktree`s in parallel** at any time; commit, push, and `git worktree remove` immediately after merge/activation.
+  3. **Max 2 runtime builds on disk (`active` + `1 rollback`)** — prune stale build/staging directories immediately after verification.
+  4. **Never run uncommitted patches or systemd drop-in hacks in production.**
