@@ -928,4 +928,81 @@ describe('OpenAI Responses previous_response_id detection and dashboard warnings
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('routes /providers/codex/backend-api/codex/* through createProviderRouter with buildCodexProxyConfig', async () => {
+    const { createProviderRouter } = await import('../src/core/provider-router.js');
+    const { buildCodexProxyConfig, CODEX_PROVIDER_ID } = await import('../src/core/codex.js');
+
+    const seenUrls: string[] = [];
+    const seenAuths: Array<string | null> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(url);
+      const headers = new Headers(init?.headers);
+      seenAuths.push(headers.get('authorization'));
+      return new Response(JSON.stringify({ id: 'resp_provider_codex', output: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const router = createProviderRouter({
+      defaultProxy: createProxy({
+        openaiUpstream: 'https://api.openai.com',
+        openaiApiKey: 'sk-proj-default',
+      }),
+      providers: [
+        {
+          id: CODEX_PROVIDER_ID,
+          protocol: 'openai',
+          proxy: buildCodexProxyConfig({
+            openaiUpstream: 'https://api.openai.com',
+            openaiApiKey: 'sk-proj-default',
+          }),
+        },
+      ],
+    });
+
+    await router(
+      new Request('http://127.0.0.1:47821/providers/codex/backend-api/codex/responses', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${CHATGPT_JWT}`,
+        },
+        body: JSON.stringify({ model: 'gpt-5.6-sol', input: 'hi' }),
+      }),
+    );
+
+    await router(
+      new Request('http://127.0.0.1:47821/providers/codex/backend-api/codex/responses/compact', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${CHATGPT_JWT}`,
+        },
+        body: JSON.stringify({ model: 'gpt-5.6-sol', input: 'hi' }),
+      }),
+    );
+
+    await router(
+      new Request('http://127.0.0.1:47821/providers/codex/backend-api/codex/models?client_version=0.1.0', {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${CHATGPT_JWT}`,
+        },
+      }),
+    );
+
+    expect(seenUrls).toEqual([
+      'https://chatgpt.com/backend-api/codex/responses',
+      'https://chatgpt.com/backend-api/codex/responses/compact',
+      'https://chatgpt.com/backend-api/codex/models?client_version=0.1.0',
+    ]);
+    expect(seenAuths).toEqual([
+      `Bearer ${CHATGPT_JWT}`,
+      `Bearer ${CHATGPT_JWT}`,
+      `Bearer ${CHATGPT_JWT}`,
+    ]);
+  });
 });

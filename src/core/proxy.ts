@@ -532,6 +532,11 @@ function processSseEvent(
   // OpenAI chunks have no `event:` line; usage only present when stream_options.include_usage is set.
   const openAIUsage = normalizeUsage((obj as { usage?: unknown }).usage);
   if (openAIUsage) state.usage = openAIUsage;
+  // Google AI Studio / Cloud Code (v1internal) streams wrap candidates + usageMetadata
+  // either at top level or nested under `response`.
+  const geminiPayload = extractGeminiPayload(obj);
+  const geminiUsage = normalizeGeminiUsageMetadata(geminiPayload.usageMetadata);
+  if (geminiUsage) state.usage = geminiUsage;
   // OpenAI Responses API streams usage nested under `response` on the terminal
   // `response.completed` (or `.incomplete`) event — not at the top level.
   // Some SSE emitters omit the `event:` line and carry `type` inside the JSON payload.
@@ -548,6 +553,7 @@ function processSseEvent(
       : eventType === 'response.incomplete' ? 'incomplete' : 'stop';
   }
   measureOpenAIChoices(obj, m);
+  measureGeminiCandidates(geminiPayload, m);
   // OpenAI chat chunks: the final chunk carries choices[].finish_reason (earlier chunks ship null).
   const choices = obj.choices;
   if (Array.isArray(choices)) {
@@ -556,6 +562,8 @@ function processSseEvent(
       if (typeof fr === 'string') state.stopReason = fr;
     }
   }
+  const geminiFinishReason = readGeminiFinishReason(geminiPayload);
+  if (geminiFinishReason) state.stopReason = geminiFinishReason;
 
   if (event === 'message_start') {
     const msg = obj.message as { usage?: Usage } | undefined;
@@ -633,6 +641,66 @@ function normalizeUsage(raw: unknown): Usage | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function extractGeminiPayload(obj: Record<string, unknown>): Record<string, unknown> {
+  return obj.response && typeof obj.response === 'object' && !Array.isArray(obj.response)
+    ? (obj.response as Record<string, unknown>)
+    : obj;
+}
+
+function normalizeGeminiUsageMetadata(raw: unknown): Usage | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const u = raw as Record<string, unknown>;
+  const out: Usage = {};
+
+  if (typeof u.promptTokenCount === 'number') out.input_tokens = u.promptTokenCount;
+  if (typeof u.cachedContentTokenCount === 'number') {
+    out.cached_tokens = u.cachedContentTokenCount;
+  }
+  const cand = typeof u.candidatesTokenCount === 'number' ? u.candidatesTokenCount : undefined;
+  const thoughts = typeof u.thoughtsTokenCount === 'number' ? u.thoughtsTokenCount : undefined;
+  if (cand !== undefined || thoughts !== undefined) {
+    out.output_tokens = (cand ?? 0) + (thoughts ?? 0);
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function measureGeminiCandidates(obj: Record<string, unknown>, m: OutputMeasurement): void {
+  const candidates = obj.candidates;
+  if (!Array.isArray(candidates)) return;
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const content = (candidate as { content?: unknown }).content as { parts?: unknown } | undefined;
+    const parts = content?.parts;
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
+      if (!part || typeof part !== 'object') continue;
+      const p = part as { text?: unknown; thought?: unknown; functionCall?: unknown };
+      if (typeof p.text === 'string') {
+        if (p.thought === true) m.thinkingChars += p.text.length;
+        else m.textChars += p.text.length;
+      } else if (p.functionCall && typeof p.functionCall === 'object') {
+        try {
+          const fc = p.functionCall as { args?: unknown };
+          m.toolUseChars += JSON.stringify(fc.args ?? fc).length;
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+}
+
+function readGeminiFinishReason(obj: Record<string, unknown>): string | undefined {
+  const candidates = obj.candidates;
+  if (!Array.isArray(candidates)) return undefined;
+  for (const c of candidates) {
+    const fr = (c as { finishReason?: unknown } | undefined)?.finishReason;
+    if (typeof fr === 'string' && fr) return fr;
+  }
+  return undefined;
+}
+
 function measureOpenAIChoices(obj: Record<string, unknown>, m: OutputMeasurement): void {
   const choices = obj.choices;
   if (!Array.isArray(choices)) return;
@@ -656,7 +724,11 @@ function measureOpenAIChoices(obj: Record<string, unknown>, m: OutputMeasurement
 /** Measure non-streaming messages.content[] — same OutputMeasurement shape as the SSE accumulator. */
 function measureFromMessageJson(j: unknown): OutputMeasurement {
   const m: OutputMeasurement = { textChars: 0, thinkingChars: 0, toolUseChars: 0, redactedBlockCount: 0 };
-  if (j && typeof j === 'object') measureOpenAIChoices(j as Record<string, unknown>, m);
+  if (j && typeof j === 'object') {
+    const obj = j as Record<string, unknown>;
+    measureOpenAIChoices(obj, m);
+    measureGeminiCandidates(extractGeminiPayload(obj), m);
+  }
   const content = (j as { content?: unknown })?.content;
   if (!Array.isArray(content)) return m;
   for (const block of content) {
@@ -699,7 +771,7 @@ function readStopReasonFromJson(j: unknown): string | undefined {
     const reason = obj.incomplete_details?.reason;
     return typeof reason === 'string' ? reason : 'incomplete';
   }
-  return undefined;
+  return readGeminiFinishReason(extractGeminiPayload(obj as Record<string, unknown>));
 }
 
 /**
@@ -799,7 +871,10 @@ function teeForUsage(res: Response, treatHeaderlessAsSse = false): {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
-          buf += decoder.decode(value, { stream: true });
+          // Normalize CRLF -> LF so Google/SSE streams delimited by \r\n\r\n parse per-event.
+          buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+          // Handle a `\r` split across chunk boundaries (trailing `\r` followed by `\n`).
+          buf = buf.replace(/\r\n/g, '\n');
           // SSE events are terminated by a blank line.
           let evEnd: number;
           while ((evEnd = buf.indexOf('\n\n')) >= 0) {
@@ -808,7 +883,7 @@ function teeForUsage(res: Response, treatHeaderlessAsSse = false): {
             processSseEvent(block, m, state);
           }
         }
-        buf += decoder.decode();
+        buf = (buf + decoder.decode()).replace(/\r\n/g, '\n');
         if (buf.trim().length > 0) processSseEvent(buf, m, state); // trailing partial event
         return { usage: state.usage, measurement: m, stopReason: state.stopReason };
       }
@@ -823,8 +898,12 @@ function teeForUsage(res: Response, treatHeaderlessAsSse = false): {
         }
         try {
           const j = JSON.parse(buf);
+          const geminiPayload =
+            j && typeof j === 'object' && !Array.isArray(j)
+              ? extractGeminiPayload(j as Record<string, unknown>)
+              : undefined;
           return {
-            usage: normalizeUsage(j?.usage),
+            usage: normalizeUsage(j?.usage) ?? normalizeGeminiUsageMetadata(geminiPayload?.usageMetadata),
             measurement: measureFromMessageJson(j),
             stopReason: readStopReasonFromJson(j),
           };
@@ -1339,10 +1418,12 @@ function extractHostname(hostHeader: string | null): string | null {
 }
 
 function isChatGPTCodexPath(pathname: string): boolean {
+  const normalized = pathname.replace(/^\/providers\/codex(?=\/)/, '');
   return (
-    pathname === '/backend-api/codex/responses' ||
-    pathname === '/backend-api/codex/models' ||
-    pathname.startsWith('/backend-api/codex/models/')
+    normalized === '/backend-api/codex/responses' ||
+    normalized === '/backend-api/codex/responses/compact' ||
+    normalized === '/backend-api/codex/models' ||
+    normalized.startsWith('/backend-api/codex/models/')
   );
 }
 
@@ -1944,7 +2025,11 @@ let responseContentType: string | undefined;
       stopReasonPromise.catch(() => undefined),
     ]).then(([usage, errorBody, measurement, stopReason]) => {
       if (usage) {
-        noteCacheOutcome(info?.sessionKey, usage.cache_read_input_tokens, usage.cache_creation_input_tokens);
+        noteCacheOutcome(
+          info?.sessionKey,
+          usage.cache_read_input_tokens ?? usage.cached_tokens,
+          usage.cache_creation_input_tokens,
+        );
       }
       if (upstreamRes.status >= 400 && responseLeftNoCache(upstreamRes.status, errorBody)) {
         markCacheDead(info?.sessionKey);

@@ -1492,4 +1492,106 @@ describe('proxy usage extraction', () => {
     expect(captured).toBeDefined();
     expect(captured!.stopReason).toBeUndefined();
   });
+
+  it('extracts usageMetadata, output chars, and finishReason from Antigravity v1internal SSE', async () => {
+    const sseBody =
+      'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"think","thought":true}]}}]}}\r\n\r\n' +
+      'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hello!"},{"functionCall":{"name":"read_file","args":{"path":"a.ts"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12000,"cachedContentTokenCount":9500,"candidatesTokenCount":40,"thoughtsTokenCount":15,"totalTokenCount":12055}}}\r\n\r\n';
+
+    const restore = mockUpstream(
+      () =>
+        new Response(sseBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+    );
+
+    let captured: ProxyEvent | undefined;
+    const proxy = createProxy({
+      transform: {},
+      onRequest: (e) => { captured = e; },
+    });
+
+    const res = await proxy(
+      new Request('http://localhost/v1internal:streamGenerateContent?alt=sse', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gemini-3.8-flash-high',
+          project: 'p',
+          request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        }),
+      }),
+    );
+    await res.text();
+    await new Promise((r) => setTimeout(r, 20));
+    restore();
+
+    expect(captured).toBeDefined();
+    expect(captured!.usage).toEqual({
+      input_tokens: 12000,
+      cached_tokens: 9500,
+      output_tokens: 55,
+    });
+    expect(captured!.measurement).toEqual({
+      textChars: 6,
+      thinkingChars: 5,
+      toolUseChars: 15,
+      redactedBlockCount: 0,
+    });
+    expect(captured!.stopReason).toBe('STOP');
+  });
+
+  it('extracts top-level Gemini usageMetadata and finishReason from JSON responses', async () => {
+    const restore = mockUpstream(
+      () =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: { role: 'model', parts: [{ text: 'done' }] },
+                finishReason: 'MAX_TOKENS',
+              },
+            ],
+            usageMetadata: {
+              promptTokenCount: 400,
+              cachedContentTokenCount: 300,
+              candidatesTokenCount: 12,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+
+    let captured: ProxyEvent | undefined;
+    const proxy = createProxy({
+      transform: {},
+      onRequest: (e) => { captured = e; },
+    });
+
+    const res = await proxy(
+      new Request('http://localhost/v1beta/models/gemini-2.5-pro:generateContent', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+      }),
+    );
+    await res.text();
+    await new Promise((r) => setTimeout(r, 20));
+    restore();
+
+    expect(captured).toBeDefined();
+    expect(captured!.usage).toEqual({
+      input_tokens: 400,
+      cached_tokens: 300,
+      output_tokens: 12,
+    });
+    expect(captured!.measurement).toEqual({
+      textChars: 4,
+      thinkingChars: 0,
+      toolUseChars: 0,
+      redactedBlockCount: 0,
+    });
+    expect(captured!.stopReason).toBe('MAX_TOKENS');
+  });
 });

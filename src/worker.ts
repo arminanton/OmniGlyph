@@ -12,6 +12,8 @@
  */
 
 import { createProxy, type ProxyConfig } from './core/proxy.js';
+import { createProviderRouter } from './core/provider-router.js';
+import { buildCodexProxyConfig, CODEX_PROVIDER_ID } from './core/codex.js';
 import {
   mergeCompressionProfileOptions,
   resolveCompressionProfile,
@@ -165,7 +167,16 @@ export default {
         tracker.emit(toTrackEvent(e));
       },
     };
-    const handle = createProxy(config);
+    const handle = createProviderRouter({
+      defaultProxy: config,
+      providers: [
+        {
+          id: CODEX_PROVIDER_ID,
+          protocol: 'openai',
+          proxy: buildCodexProxyConfig(config),
+        },
+      ],
+    });
     return handle(req);
   },
 };

@@ -14,6 +14,8 @@ import * as os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createProxy, parseGatewayHeaders, resolveUpstreams, type ProxyConfig } from './core/proxy.js';
+import { createProviderRouter } from './core/provider-router.js';
+import { buildCodexProxyConfig, CODEX_PROVIDER_ID } from './core/codex.js';
 import {
   mergeCompressionProfileOptions,
   resolveCompressionProfile,
@@ -177,7 +179,7 @@ export function parseCli(argv: string[]): RuntimeConfig {
     // Loopback by default; opt into all-interfaces exposure explicitly via HOST.
     host: process.env.HOST?.trim() || '127.0.0.1',
     upstream: process.env.ANTHROPIC_UPSTREAM ?? sharedUpstream ?? 'https://api.anthropic.com',
-    openAIUpstream: process.env.OPENAI_UPSTREAM ?? sharedUpstream ?? 'https://api.openai.com',
+    openAIUpstream: process.env.OPENAI_UPSTREAM ?? sharedUpstream,
     openAIApiKey: resolveOpenAIApiKey(),
     provider: parseProvider(process.env.OMNIGLYPH_PROVIDER),
     gatewayBaseUrl: process.env.OMNIGLYPH_GATEWAY_BASE_URL,
@@ -1086,7 +1088,7 @@ async function main(): Promise<void> {
       const tag = e.info?.compressed
         ? `compressed ${e.info.origChars}ch → ${e.info.imageCount}img/${e.info.imageBytes}B${extraTag}`
         : skipReasonTag(e.info?.reason);
-      const cacheRead = e.usage?.cache_read_input_tokens ?? 0;
+      const cacheRead = e.usage?.cache_read_input_tokens ?? e.usage?.cached_tokens ?? 0;
       const inputTokens = e.usage?.input_tokens ?? 0;
       const usageTag =
         e.usage !== undefined
@@ -1136,7 +1138,16 @@ async function main(): Promise<void> {
       tracker.emit(toTrackEvent(e));
     },
   };
-  const handle = createProxy(config);
+  const handle = createProviderRouter({
+    defaultProxy: config,
+    providers: [
+      {
+        id: CODEX_PROVIDER_ID,
+        protocol: 'openai',
+        proxy: buildCodexProxyConfig(config),
+      },
+    ],
+  });
 
   const server = createServer((req, res) => {
     Promise.resolve()
