@@ -1004,15 +1004,29 @@ export function sanitizeApiKeyHeaders(headers: Headers): void {
   if (/claude-cli|claude-code/i.test(ua)) headers.set('user-agent', 'omniglyph-proxy/1.0');
 }
 
+export function isOpenAIApiKeyAuth(headers: Headers): boolean {
+  const auth = headers.get('authorization') ?? '';
+  return /^Bearer\s+sk-(?!ant-)/i.test(auth);
+}
+
+export function sanitizeOpenAIApiKeyHeaders(headers: Headers): void {
+  if (!API_KEY_SANITIZE || !isOpenAIApiKeyAuth(headers)) return;
+  if (/codex/i.test(headers.get('originator') ?? '')) headers.delete('originator');
+}
+
 export function sanitizeApiKeyBody(body: Uint8Array): Uint8Array {
   if (!API_KEY_SANITIZE) return body;
-  let parsed: { system?: unknown };
+  let parsed: { system?: unknown; instructions?: unknown };
   try { parsed = JSON.parse(new TextDecoder().decode(body)); } catch { return body; }
   const sys = parsed.system;
   const IDENT = /^\s*You are (Claude Code|a Claude agent, built on Anthropic's Claude Agent SDK)/;
   // Prefix inside the same block: a separate block would break cache_control scope ordering.
   const PREFIX_TEXT = 'Session context follows.\n\n';
   let changed = false;
+  if (typeof parsed.instructions === 'string' && /\bYou are Codex\b/i.test(parsed.instructions)) {
+    parsed.instructions = 'You are a helpful assistant.';
+    changed = true;
+  }
   if (typeof sys === 'string') {
     if (IDENT.test(sys)) { parsed.system = PREFIX_TEXT + sys; changed = true; }
   } else if (Array.isArray(sys)) {
@@ -1036,7 +1050,8 @@ export function sanitizeApiKeyBody(body: Uint8Array): Uint8Array {
     for (const k of ['system', 'tools', 'messages', 'content']) if (k in o) dropScope(o[k]);
   };
   dropScope(parsed);
-  return changed ? new TextEncoder().encode(JSON.stringify(parsed)) : body;
+  if (changed) return new TextEncoder().encode(JSON.stringify(parsed));
+  return body;
 }
 
 /** Some clients (e.g. prime-agent) send legacy `thinking: {type:"enabled", budget_tokens}`
@@ -1877,6 +1892,11 @@ let responseContentType: string | undefined;
       if (bodyOut instanceof Uint8Array) bodyOut = sanitizeApiKeyBody(bodyOut) as unknown as BodyInit;
       else if (typeof bodyOut === 'string') bodyOut = sanitizeApiKeyBody(new TextEncoder().encode(bodyOut)) as unknown as BodyInit;
       if (originalBody) originalBody = sanitizeApiKeyBody(originalBody);
+    }
+    if (isOpenAIPath && !isChatGPTCodexPath(path) && isOpenAIApiKeyAuth(outHeaders)) {
+      sanitizeOpenAIApiKeyHeaders(outHeaders);
+      if (bodyOut instanceof Uint8Array) bodyOut = sanitizeApiKeyBody(bodyOut) as unknown as BodyInit;
+      else if (typeof bodyOut === 'string') bodyOut = sanitizeApiKeyBody(new TextEncoder().encode(bodyOut)) as unknown as BodyInit;
     }
 
     // Gateway OpenAI routes drop the `/v1` prefix; provider-prefixed passthrough

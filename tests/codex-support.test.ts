@@ -13,6 +13,7 @@ import {
   type ProxyEvent,
   transformOpenAIResponses,
 } from '../src/core/index.js';
+import { sanitizeApiKeyBody, sanitizeOpenAIApiKeyHeaders } from '../src/core/proxy.js';
 import { toTrackEvent } from '../src/core/tracker.js';
 import { DashboardState } from '../src/dashboard.js';
 import { renderRecentFragment } from '../src/dashboard/fragments.js';
@@ -1004,5 +1005,69 @@ describe('OpenAI Responses previous_response_id detection and dashboard warnings
       `Bearer ${CHATGPT_JWT}`,
       `Bearer ${CHATGPT_JWT}`,
     ]);
+  });
+
+  it('sanitizes Codex API-key headers and body without touching ChatGPT OAuth or non-Codex instructions', () => {
+    const apiKeyHeaders = new Headers({
+      authorization: 'Bearer sk-proj-test-123',
+      originator: 'codex_cli_rs',
+      'user-agent': 'codex_cli_rs/0.174.0 (Ubuntu 24.04; aarch64)',
+      'x-codex-beta-features': 'prevent_idle_sleep,remote_compaction_v2',
+      'x-client-request-id': 'req-123',
+      session_id: 'sess-123',
+      'x-custom-keep': 'yes',
+    });
+    sanitizeOpenAIApiKeyHeaders(apiKeyHeaders);
+    expect(apiKeyHeaders.has('originator')).toBe(false);
+    expect(apiKeyHeaders.get('user-agent')).toBe('codex_cli_rs/0.174.0 (Ubuntu 24.04; aarch64)');
+    expect(apiKeyHeaders.get('x-codex-beta-features')).toBe('prevent_idle_sleep,remote_compaction_v2');
+    expect(apiKeyHeaders.get('x-client-request-id')).toBe('req-123');
+    expect(apiKeyHeaders.get('session_id')).toBe('sess-123');
+    expect(apiKeyHeaders.get('x-custom-keep')).toBe('yes');
+
+    const oauthHeaders = new Headers({
+      authorization: `Bearer ${CHATGPT_JWT}`,
+      originator: 'codex_cli_rs',
+      'user-agent': 'codex_cli_rs/0.174.0',
+      'x-codex-beta-features': 'remote_compaction_v2',
+      'x-client-request-id': 'req-123',
+      session_id: 'sess-123',
+    });
+    sanitizeOpenAIApiKeyHeaders(oauthHeaders);
+    expect(oauthHeaders.get('originator')).toBe('codex_cli_rs');
+    expect(oauthHeaders.get('user-agent')).toBe('codex_cli_rs/0.174.0');
+    expect(oauthHeaders.get('x-codex-beta-features')).toBe('remote_compaction_v2');
+    expect(oauthHeaders.get('x-client-request-id')).toBe('req-123');
+    expect(oauthHeaders.get('session_id')).toBe('sess-123');
+
+    const codexBody = new TextEncoder().encode(
+      JSON.stringify({
+        model: 'gpt-6.2-astra',
+        instructions: 'You are Codex, an agent based on GPT-6.',
+        store: false,
+        reasoning: { effort: 'medium', summary: 'detailed' },
+        prompt_cache_key: '01a250a8',
+        client_metadata: { client_name: 'codex_cli_rs' },
+        input: [{ role: 'user', content: [{ type: 'input_text', text: 'hi' }] }],
+      }),
+    );
+    const sanitized = JSON.parse(new TextDecoder().decode(sanitizeApiKeyBody(codexBody)));
+    expect(sanitized.instructions).toBe('You are a helpful assistant.');
+    expect(sanitized.store).toBe(false);
+    expect(sanitized.reasoning).toEqual({ effort: 'medium', summary: 'detailed' });
+    expect(sanitized.prompt_cache_key).toBe('01a250a8');
+    expect(sanitized.client_metadata).toEqual({ client_name: 'codex_cli_rs' });
+
+    const genericBody = new TextEncoder().encode(
+      JSON.stringify({
+        model: 'gpt-6.2-astra',
+        instructions: 'Custom system prompt for my app.',
+        store: false,
+        input: 'hello',
+      }),
+    );
+    const sanitizedGeneric = JSON.parse(new TextDecoder().decode(sanitizeApiKeyBody(genericBody)));
+    expect(sanitizedGeneric.instructions).toBe('Custom system prompt for my app.');
+    expect(sanitizedGeneric.store).toBe(false);
   });
 });
