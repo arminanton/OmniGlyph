@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  GEMINI_PROFILE,
+  hasGeminiMeasuredProfile,
+  resolveGeminiProfile,
+} from '../src/core/gemini-model-profiles.js';
+import {
   isOmniGlyphSupportedModel,
   isOmniGlyphSupportedModelForScope,
   mergeCompressionProfileOptions,
@@ -282,5 +287,41 @@ describe('compression safety profiles', () => {
     expect(output.tools).toEqual([tool]);
     expect(JSON.stringify(output.messages)).toContain('src/a.ts:42 exact live result');
     expect(JSON.stringify(output.messages)).toContain('Continue from the exact live result.');
+  });
+
+  it('supports Gemini 4 Neon and all Gemini 4 models in smart-aggressive scope', () => {
+    const versions = ['4', '4.5'] as const;
+    const variants = ['neon', 'hydrogen', 'carbon', 'argon', 'krypton', 'pro', 'flash'] as const;
+    const tiers = ['low', 'medium', 'high', 'xhigh'] as const;
+
+    const gemini4Models: string[] = [];
+    for (const version of versions) {
+      gemini4Models.push(`gemini-${version}`);
+      for (const variant of variants) {
+        gemini4Models.push(`gemini-${version}-${variant}`);
+        for (const tier of tiers) {
+          gemini4Models.push(`gemini-${version}-${variant}-${tier}`);
+        }
+      }
+    }
+
+    expect(gemini4Models).toHaveLength(72);
+
+    delete process.env.OMNIGLYPH_MODELS;
+    for (const model of gemini4Models) {
+      expect(isOmniGlyphSupportedModelForScope(model, 'smart-aggressive')).toBe(true);
+      expect(hasGeminiMeasuredProfile(model)).toBe(true);
+      expect(resolveGeminiProfile(model)).toEqual(GEMINI_PROFILE);
+    }
+
+    process.env.OMNIGLYPH_MODELS = 'claude-fable-5,gemini-4-hydrogen-high,gemini';
+    for (const model of gemini4Models) {
+      expect(isOmniGlyphSupportedModelForScope(model, 'smart-aggressive')).toBe(true);
+      expect(hasGeminiMeasuredProfile(model)).toBe(true);
+      expect(resolveGeminiProfile(model)).toEqual(GEMINI_PROFILE);
+    }
+
+    expect(isOmniGlyphSupportedModelForScope('gemini-2.5-pro', 'smart-aggressive')).toBe(false);
+    expect(isOmniGlyphSupportedModelForScope('gemini-40-fake', 'smart-aggressive')).toBe(false);
   });
 });

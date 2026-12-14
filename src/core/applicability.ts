@@ -131,7 +131,7 @@ const SUPPORTED_MODEL_PATTERNS: readonly RegExp[] = [
   /^gpt-5-(?:mini|nano)(?:-|$)/i,
   // Gemini & AGY
   /^gemini-3\.(?:6|8)(?:-flash)?(?:-thinking)?(?:-|$)/i,
-  /^gemini-4-(?:argon|carbon|krypton|hydrogen)(?:-|$)/i,
+  /^gemini-4(?:\.\d+)?(?:-|$)/i,
   /^gemini(?:-(?:pro|flash))?$/i,
   /^antigravity-3\.6-flash(?:-preview)?(?:-|$)/i,
   /^agy(?:-|$)/i,

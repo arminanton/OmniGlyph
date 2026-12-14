@@ -115,6 +115,7 @@ const GEMINI_MEASURED_PROFILES: Readonly<Record<string, GptModelProfile>> = {
   'gemini-4-carbon': GEMINI_PROFILE,
   'gemini-4-krypton': GEMINI_PROFILE,
   'gemini-4-hydrogen': GEMINI_PROFILE,
+  'gemini-4-neon': GEMINI_PROFILE,
 };
 function normalizeGeminiId(model: string | null | undefined): string {
   const id = (model ?? '').toLowerCase();
